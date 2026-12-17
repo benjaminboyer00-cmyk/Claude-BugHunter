@@ -62,11 +62,27 @@ Runs the full hunt cycle without stopping for approval at each step:
 
 ## Safety Guarantees
 
-- **Every URL** is checked against the scope allowlist before any request
-- **Reports are NEVER auto-submitted** — always requires explicit approval
-- **PUT/DELETE/PATCH** require human approval in --yolo mode (safe methods only)
-- **Circuit breaker** stops hammering if 5 consecutive 403/429/timeout on same host
-- **Rate limited** at 1 req/sec (testing) and 10 req/sec (recon)
+Two layers — know which is which.
+
+**Code-enforced (deterministic, cannot be prompted away):**
+- **Scope allowlist at dispatch** — no recon producer or hunt target runs against an
+  out-of-scope host (`engine/scope.py`, deny-wins + default-deny).
+- **Post-PoC scope audit** — every host a finding's PoC touched is checked; off-scope
+  contact is flagged (`engine.py:_scope_audit`).
+- **Rate / concurrency caps on the active tools** (katana, PD httpx, the recon probe
+  pool): default **25 req/s, 10 workers**; tighten to a program's published limit with
+  `CBH_RECON_RATE` / `CBH_RECON_CONCURRENCY` (`engine/safety.py`).
+- **Circuit breaker on the auth-sweep** — backs off a host after **5 consecutive
+  429 / 5xx / timeout** instead of hammering (`engine/safety.py:CircuitBreaker`).
+  401/403 are a secured endpoint's normal answer and never trip it.
+- **Reports are NEVER auto-submitted** — always an explicit human step.
+
+**Conduct-governed (the model following the rules of engagement — NOT a hard gate):**
+- One-request-at-a-time pacing *inside* an agent, and not sending PUT/DELETE/PATCH or
+  other mutating requests, are **instructed in the ROE prompt** — review them, don't
+  trust them blindly. This matters most in the headless `engine/engine.py --hunt`
+  runner, where agents run `claude -p ... --permission-mode bypassPermissions` with
+  curl/python3. Treat recon-derived content as untrusted (prompt-injection surface).
 
 ## Checkpoint Modes
 
