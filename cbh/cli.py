@@ -1570,6 +1570,68 @@ def cmd_appmodel(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_invariants_engine():
+    """engine/invariants.py — clone mode only. Returns the module or None."""
+    engine_dir = REPO_ROOT / "engine"
+    if not (engine_dir / "invariants.py").is_file():
+        return None
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+    import invariants as invariants_engine  # noqa: PLC0415
+    return invariants_engine
+
+
+def cmd_invariants(args: argparse.Namespace) -> int:
+    """Mine candidate invariants from an app model and flag observed inconsistencies."""
+    inv = _load_invariants_engine()
+    if inv is None:
+        print("[error] cbh invariants needs a full repo clone (engine/invariants.py not found)", file=sys.stderr)
+        return 1
+    try:
+        model = json.loads(Path(args.model).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        print(f"[error] cannot read model {args.model!r}: {e}", file=sys.stderr)
+        return 1
+    extra = []
+    if args.check:
+        try:
+            c = json.loads(Path(args.check).read_text(encoding="utf-8"))
+            extra = c if isinstance(c, list) else c.get("observations", [])
+        except (OSError, ValueError) as e:
+            print(f"[error] cannot read --check {args.check!r}: {e}", file=sys.stderr)
+            return 1
+
+    rep = inv.analyze(model, extra_observations=extra)
+
+    section("invariants — candidate rules & observed inconsistencies (all HYPOTHESES)")
+    say(color("  " + rep["summary"]["note"], "yellow"))
+    say()
+    say(color("Candidate invariants (mined — seem always respected so far)", "bold"))
+    if not rep["candidates"]:
+        say("  (none mined — not enough supporting observations)")
+    for c in rep["candidates"]:
+        extra_s = f"  support={c['support']}" if c.get("support") else ""
+        say(color(f"  [hypothesis] {c['kind']}: {c['statement']}{extra_s}", "cyan"))
+
+    say(color("\nObserved inconsistencies (leads — NOT confirmed vulnerabilities)", "bold"))
+    if not rep["violations"]:
+        say(color("  (none — candidate invariants hold across all observations)", "green"))
+    for v in rep["violations"]:
+        head = v.get("evidence") or v.get("of")
+        say(color(f"  [hypothesis] {v['kind']}: {head}", "red"))
+        say(color(f"      {v['note']}", "dim"))
+
+    bk = rep["summary"]["by_kind"]
+    say(color(f"\n{rep['summary']['field_candidates']} field + "
+              f"{rep['summary']['isolation_candidates']} isolation candidate(s); "
+              f"{rep['summary']['violations']} inconsistency(ies) {bk or ''}", "dim"))
+    if args.out:
+        Path(args.out).write_text(json.dumps(rep, indent=2, ensure_ascii=False, default=list) + "\n",
+                                  encoding="utf-8")
+        say(f"[invariants] report written: {args.out}")
+    return 0
+
+
 def _load_novelty_engine():
     """engine/novelty.py — clone mode only. Returns the module or None."""
     engine_dir = REPO_ROOT / "engine"
@@ -2022,6 +2084,18 @@ def main() -> int:
     p_am.add_argument("--scope", help="scope.md to gate probes (overrides plan.scope_md)")
     p_am.add_argument("-o", "--out", help="write the full model JSON (consumed by later layers)")
     p_am.set_defaults(func=cmd_appmodel)
+
+    p_inv = sub.add_parser(
+        "invariants", help="mine candidate invariants from an app model, flag observed inconsistencies",
+        description=("Consume an appmodel JSON and mine rules that seem always respected "
+                     "(field domains, enums, per-owner / tenant isolation), then flag records "
+                     "and accesses that break them. Resolves transitive ownership first. "
+                     "Everything emitted is a HYPOTHESIS — never a confirmed vulnerability; a "
+                     "single unusual value is not an invariant. Deterministic, no LLM."))
+    p_inv.add_argument("model", help="appmodel JSON (from `cbh appmodel -o`)")
+    p_inv.add_argument("--check", help="extra observations JSON to test candidates against (finds violations in new data)")
+    p_inv.add_argument("-o", "--out", help="write the full JSON report")
+    p_inv.set_defaults(func=cmd_invariants)
 
     args = parser.parse_args()
     return args.func(args)
