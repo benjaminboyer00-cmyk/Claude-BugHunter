@@ -374,7 +374,7 @@ def cmd_recon(args: argparse.Namespace) -> int:
     say(color("[3/4] HTTP probe", "cyan"))
     from concurrent.futures import ThreadPoolExecutor, as_completed
     live = []
-    with ThreadPoolExecutor(max_workers=10) as ex:
+    with ThreadPoolExecutor(max_workers=_recon_concurrency_default()) as ex:
         futures = {ex.submit(recon_http_probe, h): h for h in resolved}
         for f in as_completed(futures):
             host = futures[f]
@@ -1031,6 +1031,406 @@ def _load_diff_engine():
     return diff_engine
 
 
+def _load_scope_engine():
+    """engine/scope.py is a flat script (clone-mode only). Returns the module or None."""
+    engine_dir = REPO_ROOT / "engine"
+    if not (engine_dir / "scope.py").is_file():
+        return None
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+    import scope as scope_engine  # noqa: PLC0415 (lazy, clone-mode-only import)
+    return scope_engine
+
+
+def _recon_concurrency_default() -> int:
+    """Pool size for the recon HTTP probe — single source of truth is
+    engine/safety.py (clone mode); falls back to the same env-clamped constant
+    so `cbh recon` stays throttle-able via CBH_RECON_CONCURRENCY everywhere."""
+    engine_dir = REPO_ROOT / "engine"
+    if (engine_dir / "safety.py").is_file():
+        if str(engine_dir) not in sys.path:
+            sys.path.insert(0, str(engine_dir))
+        try:
+            from safety import recon_concurrency  # noqa: PLC0415
+            return recon_concurrency()
+        except Exception:
+            pass
+    try:
+        return max(1, min(200, int(os.environ.get("CBH_RECON_CONCURRENCY", "10"))))
+    except (ValueError, TypeError):
+        return 10
+
+
+def _literal_host_from_rule(rule: str) -> str | None:
+    """Recover a single seedable hostname from a scope rule, else None.
+    Handles the two exact-host forms `cbh scope import` writes: a bare host and an
+    anchored `re:^host$` regex. Wildcards (`*.x`) and CIDRs (`a/24`) are not single
+    seeds, so they return None."""
+    r = rule.strip()
+    if r.startswith("re:"):
+        r = r[3:].lstrip("^").rstrip("$").replace("\\.", ".").replace("\\-", "-")
+    if "*" in r or "/" in r:
+        return None
+    return r if re.fullmatch(r"[A-Za-z0-9.\-]+", r) else None
+
+
+def cmd_scope_export(args: argparse.Namespace) -> int:
+    """Convert a scope.md into the engagement JSON that engine/engine.py expects."""
+    scope_engine = _load_scope_engine()
+    if scope_engine is None:
+        print("[error] cbh scope export needs a full repo clone (engine/scope.py not found)",
+              file=sys.stderr)
+        return 1
+    try:
+        sc = scope_engine._scope_from_md(args.scope_md)
+    except FileNotFoundError:
+        print(f"[error] scope.md not found: {args.scope_md}", file=sys.stderr)
+        return 1
+    name = args.name
+    if not name:  # prefer the scope.md title ("# Scope — GitLab") over a path-shaped sc.name
+        try:
+            for line in Path(args.scope_md).read_text(encoding="utf-8").splitlines():
+                if line.startswith("# "):
+                    name = line[2:].strip().removeprefix("Scope").lstrip(" —-:").strip() or None
+                    break
+        except OSError:
+            name = None
+    seeds = list(args.seed or [])
+    derived = not seeds
+    if derived:
+        seen = set()
+        for rule in sc.in_scope:
+            host = _literal_host_from_rule(rule)
+            if host and host not in seen:
+                seen.add(host)
+                seeds.append(f"https://{host}")
+    engagement = {
+        "name": name or "engagement",
+        "in_scope": sc.in_scope,
+        "out_of_scope": sc.out_of_scope,
+        "seeds": seeds,
+    }
+    text = json.dumps(engagement, indent=2, ensure_ascii=False)
+    if args.out:
+        Path(args.out).write_text(text + "\n", encoding="utf-8")
+        print(f"[scope] wrote {args.out} — {len(engagement['in_scope'])} in-scope, "
+              f"{len(engagement['out_of_scope'])} out-of-scope, "
+              f"{len(seeds)} seed(s){' (derived)' if derived else ''}", file=sys.stderr)
+        if not seeds:
+            print("[scope] WARNING: no concrete in-scope host to seed (only wildcards/CIDRs) — "
+                  "pass --seed URL before running the engine", file=sys.stderr)
+    else:
+        print(text)
+    return 0
+
+
+def _load_authz_engine():
+    """engine/authz.py + engine/scope.py (clone mode only). Returns (authz, scope) modules or (None, None)."""
+    engine_dir = REPO_ROOT / "engine"
+    if not (engine_dir / "authz.py").is_file():
+        return None, None
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+    import authz as authz_engine  # noqa: PLC0415
+    try:
+        import scope as scope_engine  # noqa: PLC0415
+    except ImportError:
+        scope_engine = None
+    return authz_engine, scope_engine
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow 3xx: a redirect to /login must grade as the 3xx it is, not as
+    the 200 of the login page (which would read as 'access granted')."""
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def _make_authz_fetch(allow_intrusive=False, timeout=8, max_body=200000):
+    """Build a deterministic fetch(method, url, headers) for authz, using urllib.
+    Non-destructive by default: a mutating method is refused (status 0) unless
+    allow_intrusive. Does not follow redirects. Reads at most max_body bytes."""
+    opener = urllib.request.build_opener(_NoRedirect())
+
+    def fetch(method, url, headers):
+        m = (method or "GET").upper()
+        if m not in _AUTHZ_SAFE and not allow_intrusive:
+            return 0, {}, ""   # refused: mutating method, non-destructive default
+        req = urllib.request.Request(url, method=m, headers=dict(headers or {}))
+        try:
+            with opener.open(req, timeout=timeout) as r:
+                return r.status, dict(r.headers), r.read(max_body).decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read(max_body).decode("utf-8", "replace")
+            except Exception:
+                body = ""
+            return e.code, dict(getattr(e, "headers", {}) or {}), body
+        except Exception:
+            return 0, {}, ""
+    return fetch
+
+
+_AUTHZ_SAFE = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def cmd_authz(args: argparse.Namespace) -> int:
+    """Differential authorization test from a plan JSON (identities + targets)."""
+    authz_engine, scope_mod = _load_authz_engine()
+    if authz_engine is None:
+        print("[error] cbh authz needs a full repo clone (engine/authz.py not found)", file=sys.stderr)
+        return 1
+    try:
+        plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        print(f"[error] cannot read plan {args.plan!r}: {e}", file=sys.stderr)
+        return 1
+    identities = plan.get("identities") or []
+    targets = plan.get("targets") or []
+    if not identities or not targets:
+        print("[error] plan needs non-empty 'identities' and 'targets'", file=sys.stderr)
+        return 1
+
+    scope_obj = None
+    scope_md = args.scope or plan.get("scope_md")
+    if scope_md and scope_mod is not None:
+        try:
+            scope_obj = scope_mod._scope_from_md(scope_md)
+        except FileNotFoundError:
+            print(f"[error] scope.md not found: {scope_md}", file=sys.stderr)
+            return 1
+    elif not scope_md:
+        print("[authz] WARNING: no scope.md given — targets are NOT scope-gated. "
+              "Pass --scope for a real engagement.", file=sys.stderr)
+
+    fetch = _make_authz_fetch(allow_intrusive=args.allow_intrusive)
+    matrix = authz_engine.probe_matrix(identities, targets, fetch, scope=scope_obj)
+    rep = authz_engine.report(matrix)
+
+    section("authz — differential authorization")
+    say(f"identities: {', '.join(i['name'] for i in identities)}")
+    say(f"targets: {rep['summary']['targets']} probed, {rep['summary']['skipped']} skipped (out of scope)")
+    say()
+    # access matrix
+    names = [i["name"] for i in identities]
+    say(color("Access matrix (status · granted=✓)", "cyan"))
+    header = "  " + "resource".ljust(46) + "".join(n[:10].ljust(12) for n in names)
+    say(color(header, "dim"))
+    for row in matrix:
+        res = row["target"]["url"]
+        if row.get("skipped"):
+            say("  " + res[:44].ljust(46) + color("SKIPPED (out of scope)", "yellow"))
+            continue
+        cells = ""
+        for n in names:
+            c = row["captures"].get(n, {})
+            mark = "✓" if c.get("granted") else " "
+            cells += f"{c.get('status','?')}{mark}".ljust(12)
+        say("  " + res[:44].ljust(46) + cells)
+    say()
+    anomalies = rep["anomalies"]
+    if not anomalies:
+        say(color("No authorization anomalies (observed access matches the allow-lists).", "green"))
+    else:
+        say(color(f"⚠ {len(anomalies)} authorization anomaly(ies):", "bold"))
+        for a in anomalies:
+            col = "red" if a["severity"] == "high" else "yellow"
+            say(color(f"  [{a['severity'].upper()}] {a['type']}", col)
+                + f" — {a['method']} {a['target']}")
+            say(color(f"      {a['evidence']}  (allowed: {a['allowed'] or 'none'})", "dim"))
+    if args.out:
+        Path(args.out).write_text(json.dumps(rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        say(f"\n[authz] report written: {args.out}")
+    return 0
+
+
+def _load_workflow_engine():
+    """engine/workflow.py (+ scope.py) — clone mode only. Returns (workflow, scope) or (None, None)."""
+    engine_dir = REPO_ROOT / "engine"
+    if not (engine_dir / "workflow.py").is_file():
+        return None, None
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+    import workflow as workflow_engine  # noqa: PLC0415
+    try:
+        import scope as scope_engine  # noqa: PLC0415
+    except ImportError:
+        scope_engine = None
+    return workflow_engine, scope_engine
+
+
+def _make_workflow_fetch(scope=None, allow_intrusive=False, timeout=8, max_body=200000):
+    """fetch(method, url, headers, body) for the workflow engine: JSON body, scope-gated,
+    non-destructive by default (mutating methods refused unless allow_intrusive), no redirects."""
+    opener = urllib.request.build_opener(_NoRedirect())
+
+    def fetch(method, url, headers, body):
+        m = (method or "GET").upper()
+        if scope is not None and not scope.in_scope_host(url):
+            return 0, {}, ""   # out of scope — never sent
+        if m not in _AUTHZ_SAFE and not allow_intrusive:
+            return 0, {}, ""   # refused: mutating method, non-destructive default
+        hdrs = dict(headers or {})
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+        req = urllib.request.Request(url, data=data, method=m, headers=hdrs)
+        try:
+            with opener.open(req, timeout=timeout) as r:
+                return r.status, dict(r.headers), r.read(max_body).decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            try:
+                b = e.read(max_body).decode("utf-8", "replace")
+            except Exception:
+                b = ""
+            return e.code, dict(getattr(e, "headers", {}) or {}), b
+        except Exception:
+            return 0, {}, ""
+    return fetch
+
+
+def cmd_workflow(args: argparse.Namespace) -> int:
+    """Business-logic / state-machine test from a workflow plan JSON."""
+    wf_engine, scope_mod = _load_workflow_engine()
+    if wf_engine is None:
+        print("[error] cbh workflow needs a full repo clone (engine/workflow.py not found)", file=sys.stderr)
+        return 1
+    try:
+        plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        print(f"[error] cannot read plan {args.plan!r}: {e}", file=sys.stderr)
+        return 1
+    steps = plan.get("steps") or []
+    if not steps:
+        print("[error] plan needs a non-empty 'steps' list", file=sys.stderr)
+        return 1
+
+    scope_obj = None
+    scope_md = args.scope or plan.get("scope_md")
+    if scope_md and scope_mod is not None:
+        try:
+            scope_obj = scope_mod._scope_from_md(scope_md)
+        except FileNotFoundError:
+            print(f"[error] scope.md not found: {scope_md}", file=sys.stderr)
+            return 1
+    elif not scope_md:
+        print("[workflow] WARNING: no scope.md given — steps are NOT scope-gated.", file=sys.stderr)
+
+    mutating = any((s.get("method") or "GET").upper() not in _AUTHZ_SAFE for s in steps)
+    if mutating and not args.allow_intrusive:
+        print("[workflow] NOTE: steps use mutating methods but --allow-intrusive is off; "
+              "they will be refused. Pass --allow-intrusive on an authorized lab/scope.", file=sys.stderr)
+
+    fetch = _make_workflow_fetch(scope=scope_obj, allow_intrusive=args.allow_intrusive)
+    rep = wf_engine.analyze(steps, fetch, ctx=plan.get("context"))
+
+    section("workflow — business-logic / state checks")
+    say(color("Happy path", "cyan"))
+    for t in rep["happy"]:
+        mark = color("ok", "green") if t["ok"] else color(str(t["status"]), "yellow")
+        say(f"  {t['name']:<16} {t['status']}  [{mark}]"
+            + (f"  extracted: {list(t['extracted'])}" if t["extracted"] else ""))
+    say()
+    say(f"hypotheses tested: {rep['summary']['hypotheses']}")
+    anomalies = rep["anomalies"]
+    if not anomalies:
+        say(color("No business-logic anomalies (declared controls/preconditions are enforced).", "green"))
+    else:
+        say(color(f"⚠ {len(anomalies)} business-logic anomaly(ies):", "bold"))
+        for a in anomalies:
+            col = "red" if a["severity"] == "high" else "yellow"
+            say(color(f"  [{a['severity'].upper()}] {a['type']} — step '{a['step']}'", col))
+            say(color(f"      {a['evidence']}", "dim"))
+            say(color(f"      hypothesis: {a['hypothesis']}", "dim"))
+    if args.out:
+        Path(args.out).write_text(json.dumps(rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        say(f"\n[workflow] report written: {args.out}")
+    return 0
+
+
+def _load_correlate_engine():
+    """engine/correlate.py (+ scope.py) — clone mode only. Returns (correlate, scope) or (None, None)."""
+    engine_dir = REPO_ROOT / "engine"
+    if not (engine_dir / "correlate.py").is_file():
+        return None, None
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+    import correlate as correlate_engine  # noqa: PLC0415
+    try:
+        import scope as scope_engine  # noqa: PLC0415
+    except ImportError:
+        scope_engine = None
+    return correlate_engine, scope_engine
+
+
+def cmd_correlate(args: argparse.Namespace) -> int:
+    """Cross-endpoint correlation: harvest ids from producer endpoints, feed a sink."""
+    corr, scope_mod = _load_correlate_engine()
+    if corr is None:
+        print("[error] cbh correlate needs a full repo clone (engine/correlate.py not found)", file=sys.stderr)
+        return 1
+    try:
+        plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        print(f"[error] cannot read plan {args.plan!r}: {e}", file=sys.stderr)
+        return 1
+    identities = plan.get("identities") or []
+    sink = plan.get("sink")
+    sources = plan.get("sources") or []
+    if not identities or not sink or not sources:
+        print("[error] plan needs 'identities', 'sources' (producers) and 'sink' (template with {id})",
+              file=sys.stderr)
+        return 1
+
+    scope_obj = None
+    scope_md = args.scope or plan.get("scope_md")
+    if scope_md and scope_mod is not None:
+        try:
+            scope_obj = scope_mod._scope_from_md(scope_md)
+        except FileNotFoundError:
+            print(f"[error] scope.md not found: {scope_md}", file=sys.stderr)
+            return 1
+    elif not scope_md:
+        print("[correlate] WARNING: no scope.md given — endpoints are NOT scope-gated.", file=sys.stderr)
+
+    fetch = _make_authz_fetch(allow_intrusive=args.allow_intrusive)
+    by_name = {i["name"]: i for i in identities}
+
+    section("correlate — cross-endpoint correlation")
+    say(color("Producers (harvest ids)", "cyan"))
+    bodies = []
+    for s in sources:
+        url = s["url"]
+        idy = by_name.get(s.get("as"))
+        headers = (idy or {}).get("headers", {})
+        if scope_obj is not None and not scope_obj.in_scope_host(url):
+            say("  " + color(f"SKIP (out of scope): {url}", "yellow"))
+            continue
+        status, _h, body = fetch((s.get("method") or "GET").upper(), url, headers)
+        bodies.append(body)
+        say(f"  {url}  as {s.get('as','-')} -> {status} ({len(body)}B)")
+
+    rep = corr.correlate(bodies, sink, identities, fetch, scope=scope_obj,
+                         owner=plan.get("owner"), allowed=plan.get("allowed"),
+                         method=plan.get("method", "GET"))
+    say()
+    say(f"harvested ids: {rep['summary']['harvested_ids']} → sink targets: {rep['summary']['sink_targets']}  ({sink})")
+    anomalies = rep["anomalies"]
+    if not anomalies:
+        say(color("No cross-endpoint anomalies (harvested ids are not accessible across identities).", "green"))
+    else:
+        say(color(f"⚠ {len(anomalies)} cross-endpoint anomaly(ies):", "bold"))
+        for a in anomalies:
+            col = "red" if a["severity"] == "high" else "yellow"
+            say(color(f"  [{a['severity'].upper()}] {a['type']}", col) + f" — {a['method']} {a['target']}")
+            say(color(f"      {a['evidence']}  (chained: {a['chained_from']})", "dim"))
+    if args.out:
+        Path(args.out).write_text(json.dumps(rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        say(f"\n[correlate] report written: {args.out}")
+    return 0
+
+
 def _resolve_recon_manifest(target: str, explicit_manifest: str | None) -> tuple[Path | None, str | None]:
     """Resolve recon/<target>/manifest.json, kept inside the recon/ tree.
 
@@ -1350,6 +1750,67 @@ def main() -> int:
                           help="import a truncated HackerOne export anyway (dangerous: missing "
                                "out-of-scope rules can leave excluded hosts testable)")
     p_import.set_defaults(func=cmd_scope_import)
+
+    p_export = scope_sub.add_parser(
+        "export", help="convert a scope.md into engagement.json for engine/engine.py",
+        description=("Convert an engagement scope.md (from `cbh scope import`) into the "
+                     "engagement JSON (name/in_scope/out_of_scope/seeds) that "
+                     "`engine/engine.py --scope` expects. Seeds are derived from concrete "
+                     "in-scope hosts (wildcards/CIDRs can't be a single seed) unless you "
+                     "pass --seed. This is the scope.md -> engine bridge."))
+    p_export.add_argument("scope_md", help="path to the scope.md to convert")
+    p_export.add_argument("-o", "--out", metavar="ENGAGEMENT_JSON",
+                          help="engagement.json to write (default: print to stdout)")
+    p_export.add_argument("--name", help="engagement name (default: scope.md title)")
+    p_export.add_argument("--seed", action="append", metavar="URL",
+                          help="explicit seed URL (repeatable); overrides derived seeds")
+    p_export.set_defaults(func=cmd_scope_export)
+
+    p_authz = sub.add_parser(
+        "authz", help="differential authorization test (multi-identity) + authz graph",
+        description=("Replay each target under several identities (unauth, userA, userB, "
+                     "admin…) and flag access granted to an identity not on the target's "
+                     "allow-list: missing-authentication, horizontal-idor (peer gets the "
+                     "owner's exact resource), broken-authorization (vertical/BFLA). "
+                     "Deterministic, read-only by default (mutating methods need "
+                     "--allow-intrusive). Finds access-control LOGIC flaws, not payloads."))
+    p_authz.add_argument("plan", help="plan JSON: {identities:[{name,headers}], "
+                                      "targets:[{url,method?,owner?,allowed?}], scope_md?}")
+    p_authz.add_argument("--scope", help="scope.md to gate targets (overrides plan.scope_md)")
+    p_authz.add_argument("-o", "--out", help="write the full JSON report (graph + anomalies)")
+    p_authz.add_argument("--allow-intrusive", action="store_true",
+                         help="permit mutating methods (PUT/POST/PATCH/DELETE) — off by default")
+    p_authz.set_defaults(func=cmd_authz)
+
+    p_wf = sub.add_parser(
+        "workflow", help="business-logic / state-machine test (step preconditions + invariants)",
+        description=("Run an ordered workflow (plan JSON), then probe each step's declared "
+                     "business controls (invariants, e.g. quantity>=1) and preconditions "
+                     "(required prior-state). Reports controls the server fails to enforce, "
+                     "with a testable hypothesis each. Deterministic, no LLM. Mutating steps "
+                     "need --allow-intrusive (use only on an authorized lab/scope)."))
+    p_wf.add_argument("plan", help="plan JSON: {context?:{..}, steps:[{name,method,url,body?,"
+                                   "headers?,extract?,invariants?,requires?}], scope_md?}")
+    p_wf.add_argument("--scope", help="scope.md to gate steps (overrides plan.scope_md)")
+    p_wf.add_argument("-o", "--out", help="write the full JSON report")
+    p_wf.add_argument("--allow-intrusive", action="store_true",
+                      help="permit mutating methods (POST/PUT/PATCH/DELETE) — off by default")
+    p_wf.set_defaults(func=cmd_workflow)
+
+    p_corr = sub.add_parser(
+        "correlate", help="cross-endpoint correlation: harvest ids from producers, test a sink",
+        description=("Fetch producer endpoints (as a chosen identity), harvest id-like values "
+                     "from their responses, substitute them into a sink template ('{id}'), and "
+                     "run the authz differential over the sink. Finds IDOR/BOLA that are "
+                     "invisible when the sink is fuzzed alone (you wouldn't know a valid foreign "
+                     "id). Deterministic, read-only by default."))
+    p_corr.add_argument("plan", help="plan JSON: {identities:[{name,headers}], "
+                                     "sources:[{url,as,method?}], sink:'.../{id}', owner?, allowed?, scope_md?}")
+    p_corr.add_argument("--scope", help="scope.md to gate endpoints (overrides plan.scope_md)")
+    p_corr.add_argument("-o", "--out", help="write the full JSON report")
+    p_corr.add_argument("--allow-intrusive", action="store_true",
+                        help="permit mutating methods — off by default")
+    p_corr.set_defaults(func=cmd_correlate)
 
     args = parser.parse_args()
     return args.func(args)
