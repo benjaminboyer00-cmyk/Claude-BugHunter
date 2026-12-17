@@ -1570,6 +1570,91 @@ def cmd_appmodel(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_hypothesis_engine():
+    """engine/hypothesis.py — clone mode only. Returns the module or None."""
+    engine_dir = REPO_ROOT / "engine"
+    if not (engine_dir / "hypothesis.py").is_file():
+        return None
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+    import hypothesis as hypothesis_engine  # noqa: PLC0415
+    return hypothesis_engine
+
+
+_BENCH_CMD = {"authz": "cbh authz", "workflow": "cbh workflow --allow-intrusive",
+              "correlate": "cbh correlate", "verifier": "(verifier)"}
+
+
+def cmd_hypothesis(args: argparse.Namespace) -> int:
+    """Generate model-driven vulnerability hypotheses and compile them to benches."""
+    hyp = _load_hypothesis_engine()
+    if hyp is None:
+        print("[error] cbh hypothesis needs a full repo clone (engine/hypothesis.py not found)", file=sys.stderr)
+        return 1
+    try:
+        model = json.loads(Path(args.model).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        print(f"[error] cannot read model {args.model!r}: {e}", file=sys.stderr)
+        return 1
+    identities = None
+    if args.identities:
+        try:
+            d = json.loads(Path(args.identities).read_text(encoding="utf-8"))
+            identities = d if isinstance(d, list) else d.get("identities")
+        except (OSError, ValueError) as e:
+            print(f"[error] cannot read --identities {args.identities!r}: {e}", file=sys.stderr)
+            return 1
+    invariants = None
+    if args.invariants:
+        try:
+            invariants = json.loads(Path(args.invariants).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            print(f"[error] cannot read --invariants {args.invariants!r}: {e}", file=sys.stderr)
+            return 1
+
+    cards = hyp.generate(model, invariants=invariants, identities=identities, scope_md=args.scope)
+
+    section("hypothesis — model-driven, falsifiable, compiled to benches")
+    if not cards:
+        say(color("No hypotheses generated (model lacks owned instances / relations to reason over).", "yellow"))
+    for c in cards:
+        col = {"high": "red", "medium": "yellow", "low": "dim"}.get(c["confidence"], "reset")
+        run = ""
+        if c["compiled"]:
+            run = f"  → {_BENCH_CMD.get(c['compiled']['bench'], c['compiled']['bench'])}"
+        run += "" if c["executable"] else color("  [not executable: no creds]", "dim")
+        say(color(f"[{c['id']}] {c['confidence'].upper()} {c['class']}", col) + f"  {c['title']}{run}")
+        say(color(f"    expected:  {c['expected']}", "dim"))
+        say(color(f"    suspect:   {c['suspect']}", "dim"))
+        say(color(f"    test:      {c['discriminating_test']}", "dim"))
+        say(color(f"    confirm_if:{c['confirm_if']}", "dim"))
+        say(color(f"    impact:    {c['impact']}", "dim"))
+
+    ex = sum(1 for c in cards if c["executable"])
+    say(color(f"\n{len(cards)} hypothesis(es); {ex} executable; "
+              f"by class: { {k: sum(1 for c in cards if c['class']==k) for k in sorted({c['class'] for c in cards})} }",
+              "dim"))
+
+    if args.out:
+        Path(args.out).write_text(json.dumps(cards, indent=2, ensure_ascii=False, default=list) + "\n",
+                                  encoding="utf-8")
+        say(f"[hypothesis] cards written: {args.out}")
+    if args.emit:
+        d = Path(args.emit)
+        d.mkdir(parents=True, exist_ok=True)
+        n = 0
+        for c in cards:
+            if not c["compiled"]:
+                continue
+            fp = d / f"{c['id']}-{c['compiled']['bench']}.json"
+            fp.write_text(json.dumps(c["compiled"]["plan"], indent=2, ensure_ascii=False) + "\n",
+                          encoding="utf-8")
+            n += 1
+        say(f"[hypothesis] {n} runnable plan(s) emitted to {args.emit}/ "
+            f"(run each with the matching cbh command)")
+    return 0
+
+
 def _load_invariants_engine():
     """engine/invariants.py — clone mode only. Returns the module or None."""
     engine_dir = REPO_ROOT / "engine"
@@ -2096,6 +2181,22 @@ def main() -> int:
     p_inv.add_argument("--check", help="extra observations JSON to test candidates against (finds violations in new data)")
     p_inv.add_argument("-o", "--out", help="write the full JSON report")
     p_inv.set_defaults(func=cmd_invariants)
+
+    p_hyp = sub.add_parser(
+        "hypothesis", help="generate model-driven vulnerability hypotheses, compiled to benches",
+        description=("Reason over an appmodel (+ optional invariants) to produce falsifiable "
+                     "hypotheses — horizontal authz, missing owner checks, divergent authz, "
+                     "business-invariant gaps — each with preconditions, a discriminating test, "
+                     "confirm/invalidate criteria, impact, and a COMPILED plan for an existing "
+                     "bench (authz/workflow/correlate). Not a payload list. Deterministic, no LLM."))
+    p_hyp.add_argument("model", help="appmodel JSON (from `cbh appmodel -o`)")
+    p_hyp.add_argument("--identities", help="JSON with identities+headers (e.g. the appmodel/authz plan) "
+                                            "so compiled plans are runnable")
+    p_hyp.add_argument("--invariants", help="invariants JSON (from `cbh invariants -o`) to inform business hypotheses")
+    p_hyp.add_argument("--scope", help="scope.md to embed in compiled plans")
+    p_hyp.add_argument("-o", "--out", help="write the hypothesis cards JSON")
+    p_hyp.add_argument("--emit", help="directory to write each compiled plan as a runnable JSON")
+    p_hyp.set_defaults(func=cmd_hypothesis)
 
     args = parser.parse_args()
     return args.func(args)
