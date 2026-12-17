@@ -1431,6 +1431,145 @@ def cmd_correlate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_appmodel_engine():
+    """engine/appmodel.py (+ scope.py) — clone mode only. Returns (appmodel, scope) or (None, None)."""
+    engine_dir = REPO_ROOT / "engine"
+    if not (engine_dir / "appmodel.py").is_file():
+        return None, None
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+    import appmodel as appmodel_engine  # noqa: PLC0415
+    try:
+        import scope as scope_engine  # noqa: PLC0415
+    except ImportError:
+        scope_engine = None
+    return appmodel_engine, scope_engine
+
+
+_CONF_COLOR = {"observed": "green", "inferred": "cyan", "hypothesis": "yellow"}
+
+
+def _render_appmodel(model, am):
+    """Human view of the model, with every element tagged by confidence tier."""
+    def tag(c):
+        return color(f"[{c}]", _CONF_COLOR.get(c, "reset"))
+
+    say(color("Identities (observed from supplied credentials)", "bold"))
+    if not model["identities"]:
+        say("  (none — no JWT-bearing identity supplied)")
+    for name, idy in model["identities"].items():
+        say(f"  {name}: user_id={idy.get('user_id')} email={idy.get('email')} "
+            f"role={idy.get('role')}  {tag(idy['confidence'])}")
+
+    say(color("\nResources", "bold"))
+    for rname, r in sorted(model["resources"].items()):
+        say(f"  {rname}  methods={r['methods']}  instances={len(r['instances'])}"
+            + (f"  owner_field={r['owner_field']}" if r.get("owner_field") else ""))
+        for inst, ins in list(r["instances"].items())[:6]:
+            owner = ins.get("owner") or {}
+            own = ""
+            if owner.get("identity"):
+                own = f" owner={owner['identity']} {tag(owner['confidence'])}"
+            elif owner.get("value"):
+                own = f" {owner.get('field')}={owner['value']} {tag(owner.get('confidence', am.OBSERVED))}"
+            refs = (" refs=" + ",".join(f"{k}={v}" for k, v in ins["refs"].items())) if ins.get("refs") else ""
+            say(f"    #{inst} seen_by={list(ins['seen_by'])}{own}{refs}")
+
+    say(color("\nTrust boundaries (HYPOTHESES to test — not asserted)", "bold"))
+    for b in model["trust_boundaries"]:
+        say(f"  {tag(b['confidence'])} {b['type']} on '{b['resource']}' via {b['field']}: {b['statement']}")
+    if not model["trust_boundaries"]:
+        say("  (none inferred yet)")
+
+    say(color("\nRelations", "bold"))
+    for e in model["relations"]["produces"][:12]:
+        say(f"  produces {tag(e['confidence'])}: [{e['from']}] --id {e['via_id']}--> [{e['to']}]")
+    for e in model["relations"]["references"][:12]:
+        say(f"  ref {tag(e['confidence'])}: {e['from']} --{e['field']}--> {e['to_resource']}:{e['to_instance']}")
+    for lc in model["relations"]["lifecycle"]:
+        say(f"  lifecycle {tag(lc['confidence'])}: {lc['resource']} = {lc['ops']}")
+
+    if model["state_transitions"]:
+        say(color("\nState transitions (observed)", "bold"))
+        for t in model["state_transitions"][:12]:
+            say(f"  {tag(t['confidence'])} {t['resource']}:{t['instance']} {t['field']}: {t['from']!r} -> {t['to']!r}")
+
+    if model["sensitive_fields"]:
+        say(color("\nSensitive fields (observed)", "bold"))
+        say("  " + ", ".join(sorted(model["sensitive_fields"])))
+
+    say(color("\nUnexplored (queue for the hypothesis engine)", "bold"))
+    for u in model["unexplored"][:20]:
+        where = u.get("endpoint") or u.get("resource") or ""
+        say(color(f"  - {u['what']}: {where}  ({u['why']})", "dim"))
+    if len(model["unexplored"]) > 20:
+        say(color(f"  … +{len(model['unexplored']) - 20} more", "dim"))
+
+
+def cmd_appmodel(args: argparse.Namespace) -> int:
+    """Build and display a progressive, evidence-based model of the application."""
+    am, scope_mod = _load_appmodel_engine()
+    if am is None:
+        print("[error] cbh appmodel needs a full repo clone (engine/appmodel.py not found)", file=sys.stderr)
+        return 1
+    try:
+        plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        print(f"[error] cannot read plan {args.plan!r}: {e}", file=sys.stderr)
+        return 1
+    identities = plan.get("identities") or []
+    seeds = plan.get("seeds") or []
+    if not identities and not plan.get("capture"):
+        print("[error] plan needs 'identities' (with headers) and 'seeds' (urls to probe), "
+              "or a 'capture' file of observations", file=sys.stderr)
+        return 1
+
+    scope_obj = None
+    scope_md = args.scope or plan.get("scope_md")
+    if scope_md and scope_mod is not None:
+        try:
+            scope_obj = scope_mod._scope_from_md(scope_md)
+        except FileNotFoundError:
+            print(f"[error] scope.md not found: {scope_md}", file=sys.stderr)
+            return 1
+    elif not scope_md:
+        print("[appmodel] WARNING: no scope.md — probes are NOT scope-gated.", file=sys.stderr)
+
+    observations = []
+    # 1) pre-captured observations (optional)
+    if plan.get("capture"):
+        try:
+            cap = json.loads(Path(plan["capture"]).read_text(encoding="utf-8"))
+            observations.extend(cap if isinstance(cap, list) else cap.get("observations", []))
+        except (OSError, ValueError) as e:
+            print(f"[error] cannot read capture {plan['capture']!r}: {e}", file=sys.stderr)
+            return 1
+    # 2) recon-discovered endpoints (existence only)
+    if plan.get("recon_urls"):
+        observations.extend(am.recon_observations(plan["recon_urls"]))
+    # 3) live read-only probing per identity
+    if seeds:
+        fetch = _make_authz_fetch(allow_intrusive=False)
+        observations.extend(am.observe(identities, seeds, fetch, scope=scope_obj))
+
+    model = am.build_model(observations, identities=identities)
+
+    section("appmodel — evidence-based application model")
+    say(color(f"observations: {len(model['observations'])}  "
+              f"(probe={sum(1 for o in model['observations'] if o.get('source')=='probe')}, "
+              f"recon={sum(1 for o in model['observations'] if o.get('source')=='recon')}, "
+              f"capture={sum(1 for o in model['observations'] if o.get('source')=='capture')})", "dim"))
+    say()
+    _render_appmodel(model, am)
+
+    if args.out:
+        serializable = {k: v for k, v in model.items() if not k.startswith("_")}
+        Path(args.out).write_text(json.dumps(serializable, indent=2, ensure_ascii=False, default=list) + "\n",
+                                  encoding="utf-8")
+        say(f"\n[appmodel] model written: {args.out}")
+    return 0
+
+
 def _load_novelty_engine():
     """engine/novelty.py — clone mode only. Returns the module or None."""
     engine_dir = REPO_ROOT / "engine"
@@ -1870,6 +2009,19 @@ def main() -> int:
     p_nov.add_argument("input", help="findings JSON (list) or a cbh authz/workflow/correlate report")
     p_nov.add_argument("-o", "--out", help="write the ranked JSON")
     p_nov.set_defaults(func=cmd_novelty)
+
+    p_am = sub.add_parser(
+        "appmodel", help="build an evidence-based model of the application (resources, identities, relations)",
+        description=("Probe seed endpoints read-only as each supplied identity, then build a "
+                     "progressive model of the application: resources, identities (from JWTs), "
+                     "owners, producer->consumer and foreign-key relations, state transitions, "
+                     "trust-boundary HYPOTHESES, and what is still unexplored. Every element is "
+                     "tagged observed / inferred / hypothesis with provenance. Read-only, no LLM."))
+    p_am.add_argument("plan", help="plan JSON: {identities:[{name,headers}], seeds:[url...], "
+                                   "recon_urls?:[...], capture?:path, scope_md?}")
+    p_am.add_argument("--scope", help="scope.md to gate probes (overrides plan.scope_md)")
+    p_am.add_argument("-o", "--out", help="write the full model JSON (consumed by later layers)")
+    p_am.set_defaults(func=cmd_appmodel)
 
     args = parser.parse_args()
     return args.func(args)
