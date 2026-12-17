@@ -1431,6 +1431,54 @@ def cmd_correlate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_novelty_engine():
+    """engine/novelty.py — clone mode only. Returns the module or None."""
+    engine_dir = REPO_ROOT / "engine"
+    if not (engine_dir / "novelty.py").is_file():
+        return None
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+    import novelty as novelty_engine  # noqa: PLC0415
+    return novelty_engine
+
+
+def cmd_novelty(args: argparse.Namespace) -> int:
+    """Rank findings by novelty: deprioritize known payloads, prioritize logic/access/state."""
+    nov = _load_novelty_engine()
+    if nov is None:
+        print("[error] cbh novelty needs a full repo clone (engine/novelty.py not found)", file=sys.stderr)
+        return 1
+    try:
+        data = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        print(f"[error] cannot read {args.input!r}: {e}", file=sys.stderr)
+        return 1
+    findings = nov._coerce(data)
+    if not findings:
+        print("[novelty] no findings/anomalies in input (expected a list, or a report with "
+              "'anomalies'/'findings')", file=sys.stderr)
+        return 1
+    ranked = nov.rank(findings)
+
+    section("novelty — prioritize logic/access/state, deprioritize known payloads")
+    say(color("  score  verdict       known        finding", "dim"))
+    for f in ranked:
+        n = f["novelty"]
+        label = str(f.get("type") or f.get("vuln_class") or "?")
+        where = f.get("target") or f.get("step") or ""
+        col = {"prioritize": "red", "review": "yellow", "deprioritize": "dim"}.get(n["verdict"], "reset")
+        say(color(f"  {n['score']:>4}   {n['verdict']:<12}  {str(n['known_payload'] or '-'):<11}  "
+                  f"{label} {where}", col))
+    say()
+    pr = sum(1 for f in ranked if f["novelty"]["verdict"] == "prioritize")
+    de = sum(1 for f in ranked if f["novelty"]["verdict"] == "deprioritize")
+    say(f"{pr} to prioritize · {de} deprioritized as known-payload/low-novelty · {len(ranked)} total")
+    if args.out:
+        Path(args.out).write_text(json.dumps(ranked, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        say(f"[novelty] ranked report written: {args.out}")
+    return 0
+
+
 def _resolve_recon_manifest(target: str, explicit_manifest: str | None) -> tuple[Path | None, str | None]:
     """Resolve recon/<target>/manifest.json, kept inside the recon/ tree.
 
@@ -1811,6 +1859,17 @@ def main() -> int:
     p_corr.add_argument("--allow-intrusive", action="store_true",
                         help="permit mutating methods — off by default")
     p_corr.set_defaults(func=cmd_correlate)
+
+    p_nov = sub.add_parser(
+        "novelty", help="rank findings: deprioritize known payloads, prioritize logic/access/state",
+        description=("Score and rank findings (a JSON list, or an authz/workflow/correlate "
+                     "report with 'anomalies'). A textbook payload (SQLi quote-break, <script>, "
+                     "../../etc/passwd, {{7*7}}, ${jndi:…}) is deprioritized as likely "
+                     "duplicate/known; logic / access-control / state / chained findings with "
+                     "demonstrated impact are prioritized. Deterministic, no LLM."))
+    p_nov.add_argument("input", help="findings JSON (list) or a cbh authz/workflow/correlate report")
+    p_nov.add_argument("-o", "--out", help="write the ranked JSON")
+    p_nov.set_defaults(func=cmd_novelty)
 
     args = parser.parse_args()
     return args.func(args)
