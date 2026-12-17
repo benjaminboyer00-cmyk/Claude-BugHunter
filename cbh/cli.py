@@ -1570,6 +1570,87 @@ def cmd_appmodel(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_review_engine():
+    """engine/review.py (+ scope) — clone mode only. Returns (review, scope) or (None, None)."""
+    engine_dir = REPO_ROOT / "engine"
+    if not (engine_dir / "review.py").is_file():
+        return None, None
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+    import review as review_engine  # noqa: PLC0415
+    try:
+        import scope as scope_engine  # noqa: PLC0415
+    except ImportError:
+        scope_engine = None
+    return review_engine, scope_engine
+
+
+_VERDICT_COLOR = {"confirmed": "red", "refuted": "green", "unconfirmed": "yellow"}
+_CHECK_MARK = {"pass": "✓", "fail": "✗", "warn": "~", "na": "·"}
+
+
+def cmd_review(args: argparse.Namespace) -> int:
+    """Adversarially review hypothesis cards: try to refute each; promote only survivors."""
+    rev, scope_mod = _load_review_engine()
+    if rev is None:
+        print("[error] cbh review needs a full repo clone (engine/review.py not found)", file=sys.stderr)
+        return 1
+    try:
+        data = json.loads(Path(args.cards).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        print(f"[error] cannot read cards {args.cards!r}: {e}", file=sys.stderr)
+        return 1
+    cards = data if isinstance(data, list) else data.get("cards") or data.get("hypotheses") or []
+    if not cards:
+        print("[error] no hypothesis cards in input (expected a list from `cbh hypothesis -o`)", file=sys.stderr)
+        return 1
+
+    scope_obj = None
+    scope_md = args.scope or next((c.get("compiled", {}).get("plan", {}).get("scope_md")
+                                   for c in cards if c.get("compiled")), None)
+    if scope_md and scope_mod is not None:
+        try:
+            scope_obj = scope_mod._scope_from_md(scope_md)
+        except FileNotFoundError:
+            print(f"[error] scope.md not found: {scope_md}", file=sys.stderr)
+            return 1
+    elif not scope_md:
+        print("[review] WARNING: no scope.md — probes are NOT scope-gated.", file=sys.stderr)
+
+    fetch = _make_workflow_fetch(allow_intrusive=args.allow_intrusive)
+    verdicts = rev.review_cards(cards, fetch, scope=scope_obj, allow_intrusive=args.allow_intrusive)
+
+    section("review — adversarial verification (refute-first; confirm only survivors)")
+    for v in verdicts:
+        col = _VERDICT_COLOR.get(v["verdict"], "reset")
+        say(color(f"[{v['id']}] {v['verdict'].upper()}", col) + f" {v.get('class','')} — {v.get('title','')}")
+        for c in v.get("checks", []):
+            say(color(f"    {_CHECK_MARK.get(c['result'], '?')} {c['check']}: {c['detail']}", "dim"))
+        if v.get("legitimate_explanation"):
+            say(color(f"    → refuted: {v['legitimate_explanation']}", "green"))
+        if v["verdict"] == "confirmed":
+            extra = []
+            if v.get("via_id"):
+                extra.append(f"via id {v['via_id']}")
+            if "impact_demonstrated" in v:
+                extra.append("impact shown" if v["impact_demonstrated"] else "impact not proven")
+            say(color(f"    → CONFIRMED ({', '.join(extra)})", "red"))
+
+    n = {"confirmed": 0, "refuted": 0, "unconfirmed": 0}
+    for v in verdicts:
+        n[v["verdict"]] = n.get(v["verdict"], 0) + 1
+    say(color(f"\n{n['confirmed']} confirmed · {n['refuted']} refuted · {n['unconfirmed']} unconfirmed "
+              f"(of {len(verdicts)})", "bold"))
+    if n["confirmed"] == 0:
+        say(color("No hypothesis survived adversarial review as a confirmed vulnerability.", "green"))
+
+    if args.out:
+        Path(args.out).write_text(json.dumps(verdicts, indent=2, ensure_ascii=False, default=list) + "\n",
+                                  encoding="utf-8")
+        say(f"[review] verdicts written: {args.out}")
+    return 0
+
+
 def _load_hypothesis_engine():
     """engine/hypothesis.py — clone mode only. Returns the module or None."""
     engine_dir = REPO_ROOT / "engine"
@@ -2197,6 +2278,21 @@ def main() -> int:
     p_hyp.add_argument("-o", "--out", help="write the hypothesis cards JSON")
     p_hyp.add_argument("--emit", help="directory to write each compiled plan as a runnable JSON")
     p_hyp.set_defaults(func=cmd_hypothesis)
+
+    p_rev = sub.add_parser(
+        "review", help="adversarially review hypothesis cards — refute first, confirm only survivors",
+        description=("Take hypothesis cards (from `cbh hypothesis -o`) and actively try to PROVE "
+                     "EACH FALSE: is the owner's access real, is it simply public, does a peer "
+                     "truly get the owner's content, is the impact demonstrated, is it reproducible, "
+                     "did the out-of-range write actually persist (not clamped)? A finding is "
+                     "confirmed only if every refutation fails. Read-only unless --allow-intrusive "
+                     "(needed to confirm a business-invariant write). Deterministic, no LLM."))
+    p_rev.add_argument("cards", help="hypothesis cards JSON (from `cbh hypothesis -o`)")
+    p_rev.add_argument("--scope", help="scope.md to gate probes (else taken from the cards)")
+    p_rev.add_argument("-o", "--out", help="write the verdicts JSON")
+    p_rev.add_argument("--allow-intrusive", action="store_true",
+                       help="permit the mutating probe required to confirm a business invariant")
+    p_rev.set_defaults(func=cmd_review)
 
     args = parser.parse_args()
     return args.func(args)
