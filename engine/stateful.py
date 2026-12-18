@@ -46,9 +46,10 @@ except ImportError:  # pragma: no cover
 _AUTHZ_MUTATION = re.compile(
     r"(transfer|revoke|grant|role|owner|member|share|permission|assign|"
     r"deactivate|reactivate|promote|demote|invite|remove)", re.I)
-# Enum values that read as a terminal / locked lifecycle state.
+# Enum values that read as a terminal / locked lifecycle state. Intermediate states
+# (submitted, pending, review…) are deliberately NOT here: a lock is the LAST state.
 _TERMINAL_STATE = re.compile(r"^(approved|locked|final|finalized|published|closed|"
-                             r"completed|settled|paid|archived|submitted)$", re.I)
+                             r"completed|settled|paid|archived)$", re.I)
 # A field name that scopes to a tenant (same vocabulary as the app model).
 _TENANT_KEY = re.compile(r"^(tenant|org|organization|organisation|workspace|company|team|group)_?id$", re.I)
 _MUT_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -66,8 +67,11 @@ def _identity_index(identities):
         claims = _decode_jwt(i.get("headers") or {}) or {}
         data = claims.get("data") if isinstance(claims.get("data"), dict) else claims
         if isinstance(data, dict):
-            if data.get("id") is not None:
-                uid_to_name[str(data["id"])] = name
+            uid = data.get("id")
+            if uid is None:
+                uid = data.get("sub") if data.get("sub") is not None else data.get("userId")
+            if uid is not None:
+                uid_to_name[str(uid)] = name
             for k, v in data.items():
                 if _TENANT_KEY.match(k) and v not in (None, ""):
                     tenant_of[name] = str(v)

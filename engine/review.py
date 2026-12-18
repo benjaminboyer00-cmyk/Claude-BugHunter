@@ -70,7 +70,12 @@ def _has_sensitive(body):
 def _claims(headers):
     c = _decode_jwt(headers) or {}
     d = c.get("data") if isinstance(c.get("data"), dict) else c
-    return (str(d.get("id")) if d.get("id") is not None else None), d.get("email")
+    if not isinstance(d, dict):
+        return None, None
+    uid = d.get("id")
+    if uid is None:
+        uid = d.get("sub") if d.get("sub") is not None else d.get("userId")
+    return (str(uid) if uid is not None else None), d.get("email")
 
 
 def _tenant(headers):
@@ -289,7 +294,12 @@ def _divergent(targets, owner, idmap, fetch, scope):
     return "unconfirmed", checks, {}
 
 
-_AUTHZ_FACT_KEY = re.compile(r"(owner|role|tenant|org|status|state|admin|permission|grant)", re.I)
+# Field names whose value reflects an authorization fact (ownership / tenancy /
+# role / lifecycle). Ownership vocabulary mirrors appmodel._OWNER_KEY (owner, author,
+# creator, account, customer…) so a change of e.g. authorId is seen, not just ownerId.
+_AUTHZ_FACT_KEY = re.compile(
+    r"(owner|author|creator|account|customer|assign|role|tenant|org|workspace|"
+    r"status|state|admin|permission|grant|member)", re.I)
 
 
 def _authz_fact(fetch, urls, headers, scope):
