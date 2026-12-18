@@ -1692,8 +1692,17 @@ def cmd_hypothesis(args: argparse.Namespace) -> int:
         except (OSError, ValueError) as e:
             print(f"[error] cannot read --invariants {args.invariants!r}: {e}", file=sys.stderr)
             return 1
+    captures = None
+    if getattr(args, "captures", None):
+        try:
+            c = json.loads(Path(args.captures).read_text(encoding="utf-8"))
+            captures = c if isinstance(c, list) else c.get("captures")
+        except (OSError, ValueError) as e:
+            print(f"[error] cannot read --captures {args.captures!r}: {e}", file=sys.stderr)
+            return 1
 
-    cards = hyp.generate(model, invariants=invariants, identities=identities, scope_md=args.scope)
+    cards = hyp.generate(model, invariants=invariants, identities=identities,
+                         scope_md=args.scope, captures=captures)
 
     section("hypothesis — model-driven, falsifiable, compiled to benches")
     if not cards:
@@ -2274,6 +2283,8 @@ def main() -> int:
     p_hyp.add_argument("--identities", help="JSON with identities+headers (e.g. the appmodel/authz plan) "
                                             "so compiled plans are runnable")
     p_hyp.add_argument("--invariants", help="invariants JSON (from `cbh invariants -o`) to inform business hypotheses")
+    p_hyp.add_argument("--captures", help="JSON list of observed write exchanges (a proxy log of legitimate "
+                                          "actions) to unlock multi-step / stateful hypotheses")
     p_hyp.add_argument("--scope", help="scope.md to embed in compiled plans")
     p_hyp.add_argument("-o", "--out", help="write the hypothesis cards JSON")
     p_hyp.add_argument("--emit", help="directory to write each compiled plan as a runnable JSON")

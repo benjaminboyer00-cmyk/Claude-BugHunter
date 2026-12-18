@@ -51,7 +51,13 @@ def _indexes(observations):
         path = urlparse(url).path
         res, inst = resource_of(path)
         if res and inst and o.get("status") not in (None, 404):
-            inst_url.setdefault((res, inst), url)
+            # Keep EVERY distinct URL that reaches this instance, not just the first.
+            # The same instance is often addressable on several endpoints (e.g. both
+            # /api/documents/1000 and /api/projects/100/documents/1000); keeping only
+            # one hides an endpoint whose authorization may differ.
+            urls = inst_url.setdefault((res, inst), [])
+            if url not in urls:
+                urls.append(url)
         key = f"{(o.get('method') or 'GET').upper()} {_templatize_path(path)}"
         ep_url.setdefault(key, url)
     return inst_url, ep_url, origin
@@ -82,10 +88,12 @@ def _peers(idmeta, owner):
     return [n for n in idmeta if n not in (owner, "unauth")]
 
 
-def generate(model, invariants=None, identities=None, scope_md=None):
+def generate(model, invariants=None, identities=None, scope_md=None, captures=None):
     """Return a list of hypothesis cards, highest-confidence first. `identities` is
     the list of {name, headers} with real credentials, so compiled plans are
-    runnable; without it, plans carry identity names only and are not executable."""
+    runnable; without it, plans carry identity names only and are not executable.
+    `captures` is an optional list of observed write exchanges (a proxy log of
+    legitimate actions) that unlocks the multi-step / stateful hypotheses."""
     resolve_transitive_owners(model)   # maximise known ownership before reasoning
     obs = model.get("observations", [])
     inst_url, ep_url, origin = _indexes(obs)
@@ -100,6 +108,14 @@ def generate(model, invariants=None, identities=None, scope_md=None):
     cards += _gen_missing_owner(model, ep_url, origin, idmeta, have_creds, scope_md, hid)
     cards += _gen_divergent(model, inst_url, idmeta, have_creds, scope_md, hid)
     cards += _gen_business(model, numfields, inst_url, idmeta, have_creds, scope_md, hid)
+
+    # multi-step / stateful hypotheses, only when a proxy log of write actions exists.
+    if captures:
+        try:
+            from stateful import generate as stateful_generate
+        except ImportError:  # pragma: no cover
+            from engine.stateful import generate as stateful_generate
+        cards += stateful_generate(model, captures, identities=idlist, scope_md=scope_md)
 
     rank = {"high": 3, "medium": 2, "low": 1}
     cards.sort(key=lambda c: rank.get(c["confidence"], 0), reverse=True)
@@ -120,24 +136,27 @@ def _gen_horizontal(model, inst_url, idmeta, have_creds, scope_md, hid):
             peers = _peers(idmeta, owner)
             if not peers:
                 continue
-            url = inst_url.get((rname, inst))
-            if not url:
+            urls = inst_url.get((rname, inst)) or []
+            if not urls:
                 continue
             seen = ins.get("seen_by") or {}
             already = any(seen.get(p) in (200, 201, 206) for p in peers)
             how = (ins.get("owner") or {}).get("rule", "owner-field")
-            plan = {"scope_md": scope_md, "identities": _authz_identities(idmeta),
-                    "targets": [{"url": url, "method": "GET", "owner": owner, "allowed": [owner]}]}
-            cards.append({
+            # One card per DISTINCT endpoint the instance is reachable on: an authz
+            # flaw on one path is invisible on another, so each must be tested.
+            for url in urls:
+                plan = {"scope_md": scope_md, "identities": _authz_identities(idmeta),
+                        "targets": [{"url": url, "method": "GET", "owner": owner, "allowed": [owner]}]}
+                cards.append({
                 "id": f"H{next(hid)}", "class": "horizontal-authz",
-                "title": f"{rname}:{inst} may be readable by a non-owner (BOLA)",
+                "title": f"{rname}:{inst} may be readable by a non-owner (BOLA) via {urlparse(url).path}",
                 "observations": (ins.get("provenance") or [])[:4],
                 "features": [url], "identities": [owner] + peers, "resources": [f"{rname}:{inst}"],
                 "preconditions": [f"authenticated as a non-owner identity ({', '.join(peers)})"],
                 "expected": f"only the owner ({owner}) can read {rname}:{inst}",
                 "suspect": f"a non-owner retrieves {rname}:{inst} with the owner's content",
                 "discriminating_test": f"GET {url} as {owner} and as each peer; compare status + body",
-                "confirm_if": "a non-owner gets 2xx and the body is identical to the owner's",
+                "confirm_if": "a non-owner (cross-tenant where tenants exist) gets 2xx with the owner's body",
                 "invalidate_if": "non-owners get 401/403/404 or a different (own) resource",
                 "impact": "horizontal access / IDOR-BOLA: cross-user data exposure",
                 "confidence": "high" if already else "medium",
@@ -207,8 +226,34 @@ def _gen_divergent(model, inst_url, idmeta, have_creds, scope_md, hid):
     for rname, keys in ep_by_res.items():
         if len(keys) < 2:
             continue
-        inst = next((i for (rn, i) in inst_url if rn == rname), None)
-        if inst is None:
+        # A compilable, reviewable plan needs the SAME instance reachable on >=2 of
+        # those endpoints, plus a known owner (so the reviewer has a reference view).
+        chosen = None
+        for inst, ins in model.get("resources", {}).get(rname, {}).get("instances", {}).items():
+            owner = (ins.get("owner") or {}).get("identity")
+            urls = inst_url.get((rname, inst)) or []
+            if owner and len({urlparse(u).path for u in urls}) >= 2:
+                chosen = (inst, owner, urls)
+                break
+        if chosen:
+            inst, owner, urls = chosen
+            plan = {"scope_md": scope_md, "identities": _authz_identities(idmeta),
+                    "targets": [{"url": u, "method": "GET", "owner": owner, "allowed": [owner]} for u in urls]}
+            cards.append({
+                "id": f"H{next(hid)}", "class": "divergent-authz",
+                "title": f"'{rname}':{inst} is reachable via {len(urls)} paths that may enforce authz differently",
+                "observations": (ins.get("provenance") or [])[:4],
+                "features": sorted(keys), "identities": list(idmeta), "resources": [f"{rname}:{inst}"],
+                "preconditions": ["the same resource instance is addressable on each endpoint"],
+                "expected": "every path enforces the same ownership check",
+                "suspect": "one path is stricter than another for the same resource",
+                "discriminating_test": f"request {rname}:{inst} on each path as a non-owner; compare",
+                "confirm_if": "one endpoint grants a non-owner (cross-tenant) what another denies",
+                "invalidate_if": "all endpoints agree",
+                "impact": "authorization bypass via an alternate endpoint",
+                "confidence": "medium",
+                "compiled": {"bench": "authz", "plan": plan}, "executable": have_creds,
+            })
             continue
         cards.append({
             "id": f"H{next(hid)}", "class": "divergent-authz",
@@ -224,8 +269,8 @@ def _gen_divergent(model, inst_url, idmeta, have_creds, scope_md, hid):
             "impact": "authorization bypass via an alternate endpoint",
             "confidence": "medium",
             "compiled": None, "executable": False,
-            "reason_not_compiled": "needs the same instance addressable on each endpoint; build an authz "
-                                   "plan with both URLs once a shared instance id is confirmed",
+            "reason_not_compiled": "no single instance seen on >=2 paths with a known owner; "
+                                   "probe one shared instance on each endpoint first",
         })
     return cards
 
@@ -241,9 +286,10 @@ def _gen_business(model, numfields, inst_url, idmeta, have_creds, scope_md, hid)
         if not owned:
             continue
         inst, owner = owned[0]
-        url = inst_url.get((rname, inst))
-        if not url:
+        urls = inst_url.get((rname, inst)) or []
+        if not urls:
             continue
+        url = urls[0]
         headers = idmeta.get(owner, {}).get("headers", {})
         for field in sorted(fields):
             plan = {

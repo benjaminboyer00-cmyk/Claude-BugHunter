@@ -25,15 +25,16 @@ All probes are read-only except a business-invariant confirmation, which must mu
 and is gated behind allow_intrusive; without it the verdict is `unconfirmed`.
 """
 import re
+from urllib.parse import urlparse
 
 try:
     from authz import _fingerprint
     from appmodel import (_decode_jwt, _parse_json, _direct_scalars, _primary,
-                          _SENSITIVE_KEY, _OWNER_KEY)
+                          _SENSITIVE_KEY, _OWNER_KEY, _TENANT_KEY)
 except ImportError:  # pragma: no cover
     from engine.authz import _fingerprint
     from engine.appmodel import (_decode_jwt, _parse_json, _direct_scalars,
-                                 _primary, _SENSITIVE_KEY, _OWNER_KEY)
+                                 _primary, _SENSITIVE_KEY, _OWNER_KEY, _TENANT_KEY)
 
 GRANT = frozenset({200, 201, 206})
 
@@ -70,6 +71,20 @@ def _claims(headers):
     c = _decode_jwt(headers) or {}
     d = c.get("data") if isinstance(c.get("data"), dict) else c
     return (str(d.get("id")) if d.get("id") is not None else None), d.get("email")
+
+
+def _tenant(headers):
+    """The tenant/org this credential belongs to, read from its JWT claims (orgId,
+    tenantId, …). None when there is no tenant dimension (a single-tenant app or an
+    opaque token) — callers then fall back to owner-only reasoning."""
+    c = _decode_jwt(headers) or {}
+    d = c.get("data") if isinstance(c.get("data"), dict) else c
+    if not isinstance(d, dict):
+        return None
+    for k, v in d.items():
+        if _TENANT_KEY.match(k) and v not in (None, ""):
+            return str(v)
+    return None
 
 
 def _owner_id_of(body):
@@ -129,24 +144,45 @@ def _horizontal(url, owner, idmap, fetch, scope):
                                    "legitimate_explanation": "resource is public (unauth sees identical content)"}
     add("not-public", "pass", f"unauth -> {u_status} (not the owner's content)")
 
-    # 3) does a peer really get the owner's content?
-    peers = [n for n in idmap if n not in (owner, "unauth")]
-    peer_hit, peer_body = None, None
-    for p in peers:
+    # 3) does a peer really get the owner's content? Test EVERY peer (do not stop at
+    #    the first hit): which peer matters depends on the tenant dimension below.
+    owner_tenant = _tenant(owner_hdr)
+    hits = []        # [(peer, body, tenant)] of peers that got the owner's content
+    self_reads = []  # peers whose matching read was actually their OWN resource
+    for p in peers_of(idmap, owner):
         p_status, p_body, _ = _get(fetch, url, idmap.get(p, {}), scope)
         if p_status in GRANT and _fingerprint(p_body or "") == owner_fp:
-            peer_hit, peer_body = p, p_body
-            break
-    if not peer_hit:
-        add("peer-gets-owner-content", "fail", "no peer identity retrieved the owner's content")
+            if _is_self_read(p_body, idmap.get(p, {})):
+                self_reads.append(p)   # reading its OWN resource — not a violation
+            else:
+                hits.append((p, p_body, _tenant(idmap.get(p, {}))))
+    if not hits:
+        if self_reads:
+            add("peer-not-owner", "fail",
+                f"the matching read(s) were the peer's own resource ({', '.join(self_reads)}) — self-read")
+            return "refuted", checks, {"reproducible": reproducible,
+                                       "legitimate_explanation": "the peer is reading its own resource"}
+        add("peer-gets-owner-content", "fail", "no non-owner identity retrieved the owner's content")
         return "unconfirmed", checks, {"reproducible": reproducible}
-    add("peer-gets-owner-content", "pass", f"peer '{peer_hit}' got the owner's exact content")
 
-    # 3b) refute: is the peer simply reading its OWN resource?
-    if _is_self_read(peer_body, idmap.get(peer_hit, {})):
-        add("peer-not-owner", "fail", f"the resource is '{peer_hit}'s own — self-read, not a violation")
-        return "refuted", checks, {"reproducible": reproducible,
-                                   "legitimate_explanation": "the peer is reading its own resource"}
+    # 3b) tenant discipline. A cross-TENANT read is an unambiguous isolation break.
+    #     A same-tenant, cross-owner read may be intended tenant sharing (e.g. every
+    #     member of an org can see the org's projects) — not confirmed on its own.
+    cross = [h for h in hits if owner_tenant and h[2] and h[2] != owner_tenant]
+    chosen = cross[0] if cross else hits[0]
+    peer_hit, peer_body, peer_tenant = chosen
+    add("peer-gets-owner-content", "pass",
+        f"peer '{peer_hit}' got the owner's exact content"
+        + (f" (cross-tenant: {peer_tenant} ≠ {owner_tenant})" if cross else ""))
+    if owner_tenant and not cross:
+        add("cross-tenant", "warn",
+            f"only same-tenant peers ({owner_tenant}) read it — may be intended tenant sharing, "
+            f"not an isolation break")
+        return "unconfirmed", checks, {"reproducible": reproducible, "peer": peer_hit,
+                                       "same_tenant_only": True, "owner_tenant": owner_tenant}
+    if owner_tenant:
+        add("cross-tenant", "pass",
+            f"peer tenant {peer_tenant} ≠ owner tenant {owner_tenant}: cross-tenant isolation break")
 
     # 4) true ownership — read precisely from the owner field (no substring guessing)
     labeled_uid, _ = _claims(owner_hdr)
@@ -174,7 +210,281 @@ def _horizontal(url, owner, idmap, fetch, scope):
 
     return "confirmed", checks, {"reproducible": reproducible, "impact_demonstrated": bool(impact),
                                  "peer": peer_hit, "third_party_owner": third_party,
-                                 "resource_owner_id": real_owner}
+                                 "resource_owner_id": real_owner,
+                                 "cross_tenant": bool(cross),
+                                 "owner_tenant": owner_tenant, "peer_tenant": peer_tenant}
+
+
+def peers_of(idmap, owner):
+    """Every candidate attacker identity: all supplied identities except the owner
+    and the unauthenticated baseline (which the public check already covers)."""
+    return [n for n in idmap if n not in (owner, "unauth")]
+
+
+def _divergent(targets, owner, idmap, fetch, scope):
+    """Adversarial review of a divergent-authz hypothesis: the SAME resource instance
+    is addressable via several endpoints, and one path may enforce authorization more
+    loosely than another. Confirmed only if a non-owner (a cross-tenant peer when a
+    tenant dimension exists) is GRANTED the owner's content on one path while DENIED
+    on another — a real authorization bypass via an alternate endpoint."""
+    checks = []
+
+    def add(name, result, detail):
+        checks.append({"check": name, "result": result, "detail": detail})
+
+    urls = [t.get("url") for t in targets if t.get("url")]
+    owner_hdr = idmap.get(owner, {})
+    owner_tenant = _tenant(owner_hdr)
+
+    # premise: the owner can reach the resource on at least one path (gives us the
+    # reference content and the real owner id).
+    owner_views = {}
+    for u in urls:
+        st, body, skip = _get(fetch, u, owner_hdr, scope)
+        if skip:
+            continue
+        owner_views[u] = (st, body)
+    granted_to_owner = {u: b for u, (s, b) in owner_views.items() if s in GRANT}
+    if not granted_to_owner:
+        add("owner-can-access", "fail", f"owner '{owner}' reached none of {urls}")
+        return "unconfirmed", checks, {}
+    ref_url = next(iter(granted_to_owner))
+    ref_fp = _fingerprint(granted_to_owner[ref_url] or "")
+    add("owner-can-access", "pass", f"owner '{owner}' reads the resource on {len(granted_to_owner)} path(s)")
+
+    # candidate attackers, cross-tenant first when the app is multi-tenant.
+    peers = peers_of(idmap, owner)
+    peers.sort(key=lambda p: 0 if (owner_tenant and _tenant(idmap.get(p, {}))
+                                   and _tenant(idmap.get(p, {})) != owner_tenant) else 1)
+    for p in peers:
+        p_tenant = _tenant(idmap.get(p, {}))
+        grants, denies = [], []
+        for u in urls:
+            st, body, skip = _get(fetch, u, idmap.get(p, {}), scope)
+            if skip:
+                continue
+            if st in GRANT and _fingerprint(body or "") == ref_fp and not _is_self_read(body, idmap.get(p, {})):
+                grants.append(u)
+            elif st not in GRANT:
+                denies.append((u, st))
+        if grants and denies:
+            cross = bool(owner_tenant and p_tenant and p_tenant != owner_tenant)
+            if owner_tenant and not cross:
+                continue   # same-tenant divergence may be intended; keep looking
+            add("divergent-enforcement", "pass",
+                f"peer '{p}' granted on {grants} but denied on {[d[0] for d in denies]} "
+                f"({[d[1] for d in denies]})")
+            real_owner, _ = _owner_id_of(granted_to_owner[ref_url])
+            impact = _has_sensitive(granted_to_owner[ref_url])
+            add("impact-demonstrated", "pass" if impact else "warn",
+                "permissive path exposes sensitive fields" if impact
+                else "authorization bypass confirmed; no obviously-sensitive field in body")
+            return "confirmed", checks, {
+                "peer": p, "cross_tenant": cross, "owner_tenant": owner_tenant,
+                "peer_tenant": p_tenant, "resource_owner_id": real_owner,
+                "permissive_path": grants[0], "restrictive_path": denies[0][0],
+                "impact_demonstrated": bool(impact)}
+    add("divergent-enforcement", "fail",
+        "no non-owner was granted on one path and denied on another (paths agree)")
+    return "unconfirmed", checks, {}
+
+
+_AUTHZ_FACT_KEY = re.compile(r"(owner|role|tenant|org|status|state|admin|permission|grant)", re.I)
+
+
+def _authz_fact(fetch, urls, headers, scope):
+    """A snapshot of the authorization-relevant fields visible to `headers` across
+    the given URLs (ownership / role / status). Used to prove a control actually
+    changed something before claiming a capability is residual."""
+    snap = {}
+    for u in urls or []:
+        st, body, skip = _get(fetch, u, headers, scope)
+        if skip or st not in GRANT:
+            continue
+        data = _direct_scalars(_primary(_parse_json(body) or {}))
+        for k, v in data.items():
+            if _AUTHZ_FACT_KEY.search(k):
+                snap[f"{urlparse(u).path}:{k}"] = v
+    return snap
+
+
+def _residual(plan, idmap, fetch, scope, allow_intrusive):
+    """A control that changes authorization runs; if an authz FACT about the
+    principal changes yet a previously-held capability still works, the permission
+    was not revoked (residual). Refute-first and intrusive."""
+    checks = []
+
+    def add(name, result, detail):
+        checks.append({"check": name, "result": result, "detail": detail})
+
+    if not allow_intrusive:
+        add("intrusive-required", "na", "drives writes; re-run with allow_intrusive")
+        return "unconfirmed", checks, {}
+
+    principal = plan.get("principal")
+    actor = plan.get("actor")
+    ph = idmap.get(principal, {})
+    cap = plan.get("capability", {})
+    ctrl = plan.get("control", {})
+    facts = plan.get("fact_sources", [])
+
+    # 1) premise: the principal can perform the capability now.
+    if scope is not None and not scope.in_scope_host(cap.get("url", "")):
+        add("scope", "fail", "capability out-of-scope")
+        return "unconfirmed", checks, {}
+    s0, _h, _b = _call(fetch, cap.get("method", "PUT"), cap["url"], ph, cap.get("body"))
+    if s0 not in GRANT:
+        add("capability-held-before", "fail", f"principal '{principal}' got {s0} before the control")
+        return "unconfirmed", checks, {"premise_broken": True}
+    add("capability-held-before", "pass", f"principal '{principal}' could {cap.get('method')} -> {s0}")
+
+    before = _authz_fact(fetch, facts, ph, scope)
+
+    # 2) run the control as its actor.
+    cs, _h, _b = _call(fetch, ctrl.get("method", "POST"), ctrl["url"], idmap.get(actor, {}), ctrl.get("body"))
+    if cs not in GRANT:
+        add("control-applied", "fail", f"control returned {cs}; nothing to revoke")
+        return "unconfirmed", checks, {}
+    add("control-applied", "pass", f"control '{actor}' -> {cs}")
+
+    # 3) refute: did an authorization fact about the principal actually change? If
+    #    nothing changed, we cannot claim the control was meant to revoke anything.
+    after = _authz_fact(fetch, facts, ph, scope)
+    changed = {k: (before.get(k), after.get(k)) for k in set(before) | set(after)
+               if before.get(k) != after.get(k)}
+    if not changed:
+        add("authz-fact-changed", "fail",
+            "no ownership/role/status fact about the principal changed after the control")
+        return "unconfirmed", checks, {"fact_before": before, "fact_after": after}
+    add("authz-fact-changed", "pass", f"authorization fact(s) changed: {changed}")
+
+    # 4) the capability must now be gone. If it still works, it is residual.
+    s1, _h, _b = _call(fetch, cap.get("method", "PUT"), cap["url"], ph, cap.get("body"))
+    if s1 in GRANT:
+        add("capability-revoked", "fail",
+            f"principal '{principal}' still performs {cap.get('method')} {urlparse(cap['url']).path} "
+            f"(-> {s1}) after losing authorization")
+        return "confirmed", checks, {"peer": principal, "changed_facts": changed,
+                                     "impact_demonstrated": True}
+    add("capability-revoked", "pass", f"capability correctly denied now (-> {s1})")
+    return "refuted", checks, {"legitimate_explanation": "the control revoked the capability"}
+
+
+def _accumulation(plan, idmap, fetch, scope, allow_intrusive):
+    """A legitimate single action, replayed, must not drive a numeric field out of
+    its domain. Confirmed only if the value actually crosses the floor."""
+    checks = []
+
+    def add(name, result, detail):
+        checks.append({"check": name, "result": result, "detail": detail})
+
+    if not allow_intrusive:
+        add("intrusive-required", "na", "replays an action; re-run with allow_intrusive")
+        return "unconfirmed", checks, {}
+
+    as_ = plan.get("as")
+    hdr = idmap.get(as_, {})
+    action = plan.get("action", {})
+    read = plan.get("read", {})
+    field = plan.get("field")
+    floor = plan.get("floor", 0)
+    repeats = int(plan.get("repeats", 12))
+
+    if scope is not None and not scope.in_scope_host(action.get("url", "")):
+        add("scope", "fail", "action out-of-scope")
+        return "unconfirmed", checks, {}
+
+    def read_field():
+        st, body, _ = _get(fetch, read.get("url"), hdr, scope)
+        return _direct_scalars(_primary(_parse_json(body) or {})).get(field), st
+
+    before, _ = read_field()
+    a0, _h, _b = _call(fetch, action.get("method", "POST"), action["url"], hdr, action.get("body"))
+    if a0 not in GRANT:
+        add("single-call-legitimate", "fail", f"a single action call was rejected ({a0})")
+        return "unconfirmed", checks, {}
+    add("single-call-legitimate", "pass", f"single call accepted ({a0})")
+    mid, _ = read_field()
+    if mid == before:
+        add("action-has-effect", "fail", f"{field} unchanged after one call ({before!r}); idempotent/no-op")
+        return "refuted", checks, {"legitimate_explanation": "the action does not accumulate (idempotent)"}
+    for _ in range(repeats - 1):
+        _call(fetch, action.get("method", "POST"), action["url"], hdr, action.get("body"))
+    after, _ = read_field()
+    if isinstance(after, (int, float)) and not isinstance(after, bool) and after < floor:
+        add("floor-crossed", "pass", f"{field} = {after!r} < floor {floor!r} after {repeats} calls")
+        return "confirmed", checks, {"field": field, "before": before, "after": after,
+                                     "floor": floor, "impact_demonstrated": True}
+    add("floor-crossed", "fail", f"{field} = {after!r} stayed within its domain (>= {floor!r})")
+    return "refuted", checks, {"legitimate_explanation": f"{field} is bounded at the floor"}
+
+
+def _conditional_lock(plan, idmap, fetch, scope, allow_intrusive):
+    """A locked/terminal resource must reject edits. Confirmed if the edit that
+    declares the terminal state is rejected (the lock exists) but the same edit with
+    that field omitted is accepted and persists (the lock reads the request, not
+    the stored state)."""
+    checks = []
+
+    def add(name, result, detail):
+        checks.append({"check": name, "result": result, "detail": detail})
+
+    if not allow_intrusive:
+        add("intrusive-required", "na", "drives state and writes; re-run with allow_intrusive")
+        return "unconfirmed", checks, {}
+
+    hdr = idmap.get(plan.get("as"), {})
+    url = plan.get("url")
+    sfield = plan.get("status_field")
+    terminal = plan.get("terminal")
+    cfield = plan.get("content_field")
+
+    if scope is not None and not scope.in_scope_host(url or ""):
+        add("scope", "fail", "out-of-scope")
+        return "unconfirmed", checks, {}
+
+    # 1) drive the resource to the terminal state.
+    for step in plan.get("drive", []):
+        _call(fetch, step.get("method", "PUT"), step.get("url", url), hdr, step.get("body"))
+    st, body, _ = _get(fetch, url, hdr, scope)
+    cur = _direct_scalars(_primary(_parse_json(body) or {})).get(sfield)
+    if str(cur) != str(terminal):
+        add("terminal-reached", "fail", f"{sfield} is {cur!r}, not {terminal!r}; cannot test the lock")
+        return "unconfirmed", checks, {}
+    add("terminal-reached", "pass", f"{sfield} = {terminal!r}")
+
+    # 2) the lock must exist: an edit DECLARING the terminal state is rejected.
+    probe_val = "__lockprobe__"
+    ds, _h, _b = _call(fetch, "PUT", url, hdr, {sfield: terminal, cfield: probe_val})
+    if ds in GRANT:
+        add("lock-exists", "fail", f"edit declaring {sfield}={terminal!r} was accepted ({ds}); no lock here")
+        return "unconfirmed", checks, {}
+    add("lock-exists", "pass", f"edit declaring {sfield}={terminal!r} rejected ({ds})")
+
+    # 3) the bypass: the SAME edit with the status field omitted.
+    bypass_val = "__bypass__"
+    bs, _h, _b = _call(fetch, "PUT", url, hdr, {cfield: bypass_val})
+    _st, after_body, _ = _get(fetch, url, hdr, scope)
+    persisted = _direct_scalars(_primary(_parse_json(after_body) or {})).get(cfield) == bypass_val
+    if bs in GRANT and persisted:
+        add("lock-bypassed", "pass", f"omitting {sfield} accepted the edit ({bs}) and {cfield} persisted")
+        return "confirmed", checks, {"status_field": sfield, "terminal": terminal,
+                                     "content_field": cfield, "impact_demonstrated": True}
+    add("lock-bypassed", "fail", f"omitting {sfield} -> {bs}, persisted={persisted}")
+    return "refuted", checks, {"legitimate_explanation": "the lock holds when the field is omitted"}
+
+
+def _stateful(card, idmap, fetch, scope, allow_intrusive):
+    pattern = (card.get("compiled") or {}).get("plan", {}).get("pattern")
+    plan = card["compiled"]["plan"]
+    if pattern == "residual-access":
+        return _residual(plan, idmap, fetch, scope, allow_intrusive)
+    if pattern == "accumulation":
+        return _accumulation(plan, idmap, fetch, scope, allow_intrusive)
+    if pattern == "conditional-lock":
+        return _conditional_lock(plan, idmap, fetch, scope, allow_intrusive)
+    return "unconfirmed", [{"check": "pattern", "result": "fail",
+                            "detail": f"unknown stateful pattern {pattern!r}"}], {}
 
 
 def _business(step, idmap, fetch, scope, allow_intrusive):
@@ -249,8 +559,16 @@ def review_card(card, fetch, scope=None, allow_intrusive=False):
     idmap = _idmap(plan)
 
     if bench == "authz":
-        tgt = plan["targets"][0]
-        verdict, checks, meta = _horizontal(tgt["url"], tgt.get("owner"), idmap, fetch, scope)
+        targets = plan.get("targets") or []
+        # one instance addressable on several paths -> divergent-authz review;
+        # a single target -> the horizontal/BOLA review.
+        distinct_urls = {t.get("url") for t in targets}
+        if card.get("class") == "divergent-authz" or len(distinct_urls) > 1:
+            owner = next((t.get("owner") for t in targets if t.get("owner")), None)
+            verdict, checks, meta = _divergent(targets, owner, idmap, fetch, scope)
+        else:
+            tgt = targets[0]
+            verdict, checks, meta = _horizontal(tgt["url"], tgt.get("owner"), idmap, fetch, scope)
     elif bench == "correlate":
         owner = plan.get("owner")
         src = (plan.get("sources") or [{}])[0].get("url")
@@ -269,6 +587,8 @@ def review_card(card, fetch, scope=None, allow_intrusive=False):
                 verdict, checks, meta = v, c, m
     elif bench == "workflow":
         verdict, checks, meta = _business(plan["steps"][0], idmap, fetch, scope, allow_intrusive)
+    elif bench == "stateful":
+        verdict, checks, meta = _stateful(card, idmap, fetch, scope, allow_intrusive)
     else:
         return {**base, "verdict": "unconfirmed", "checks": [], "reason": f"no reviewer for bench {bench}"}
 

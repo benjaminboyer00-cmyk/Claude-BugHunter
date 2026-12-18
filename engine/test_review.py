@@ -151,3 +151,78 @@ def test_scope_gates_review():
         raise AssertionError("must not fetch out of scope")
     v = review.review_card(_authz_card(), fetch, scope=S())
     assert v["verdict"] == "unconfirmed"
+
+
+# ---------------------------------------------------------------- tenant discipline (L4)
+import base64 as _b64
+
+
+def _jwt_org(uid, org):
+    p = _b64.urlsafe_b64encode(json.dumps({"data": {"id": uid, "orgId": org}}).encode()).decode().rstrip("=")
+    return "h." + p + ".s"
+
+
+def _multitenant_card(url, cls="horizontal-authz", targets=None):
+    ids = [{"name": "unauth", "headers": {}},
+           {"name": "alice", "headers": {"Authorization": "Bearer " + _jwt_org(1, "A")}},
+           {"name": "bob", "headers": {"Authorization": "Bearer " + _jwt_org(2, "A")}},
+           {"name": "carol", "headers": {"Authorization": "Bearer " + _jwt_org(3, "B")}}]
+    plan = {"identities": ids, "targets": targets or [{"url": url, "owner": "alice", "allowed": ["alice"]}]}
+    return {"id": "H1", "class": cls, "title": "t", "compiled": {"bench": "authz", "plan": plan}}
+
+
+DOC = '{"data":{"id":1000,"projectId":100,"ownerId":1,"content":"alpha"}}'
+
+
+def test_same_tenant_cross_owner_read_is_not_confirmed():
+    # bob (org A) reads alice's (org A) doc -> may be intended org sharing, carol (B) denied.
+    def fetch(method, url, headers, body=None):
+        org = review._tenant(headers)
+        if org in ("A",):
+            return 200, {}, DOC
+        return 403, {}, "forbidden"          # carol (B) and unauth blocked
+    v = review.review_card(_multitenant_card("http://x/api/projects/100"), fetch)
+    assert v["verdict"] == "unconfirmed"
+    assert v.get("same_tenant_only") is True
+
+
+def test_cross_tenant_read_is_confirmed_and_prefers_the_cross_tenant_peer():
+    # bob (A) AND carol (B) both read alice's doc -> the cross-tenant peer is the violation.
+    def fetch(method, url, headers, body=None):
+        if headers.get("Authorization"):
+            return 200, {}, DOC
+        return 401, {}, "no"
+    v = review.review_card(_multitenant_card("http://x/api/documents/1000"), fetch)
+    assert v["verdict"] == "confirmed"
+    assert v["peer"] == "carol" and v["cross_tenant"] is True
+    assert v["resource_owner_id"] == "1"
+
+
+def test_divergent_authz_confirmed_when_one_path_leaks_cross_tenant():
+    strict = "http://x/api/projects/100/documents/1000"
+    loose = "http://x/api/documents/1000"
+
+    def fetch(method, url, headers, body=None):
+        org = review._tenant(headers)
+        if url == strict:
+            return (200, {}, DOC) if org == "A" else (403, {}, "forbidden")  # org-scoped
+        if url == loose:
+            return (200, {}, DOC) if headers.get("Authorization") else (401, {}, "no")  # any auth user
+        return 404, {}, "nf"
+    card = _multitenant_card(loose, cls="divergent-authz",
+                             targets=[{"url": strict, "owner": "alice", "allowed": ["alice"]},
+                                      {"url": loose, "owner": "alice", "allowed": ["alice"]}])
+    v = review.review_card(card, fetch)
+    assert v["verdict"] == "confirmed"
+    assert v["peer"] == "carol" and v["cross_tenant"] is True
+    assert v["permissive_path"] == loose and v["restrictive_path"] == strict
+
+
+def test_divergent_authz_unconfirmed_when_paths_agree():
+    def fetch(method, url, headers, body=None):
+        org = review._tenant(headers)
+        return (200, {}, DOC) if org == "A" else (403, {}, "forbidden")   # both paths org-scoped alike
+    card = _multitenant_card("http://x/api/documents/1000", cls="divergent-authz",
+                             targets=[{"url": "http://x/api/projects/100/documents/1000", "owner": "alice"},
+                                      {"url": "http://x/api/documents/1000", "owner": "alice"}])
+    assert review.review_card(card, fetch)["verdict"] == "unconfirmed"

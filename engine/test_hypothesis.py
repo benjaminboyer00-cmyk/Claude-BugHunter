@@ -100,3 +100,43 @@ def test_every_compiled_card_targets_a_real_bench():
     for c in cards:
         if c["compiled"]:
             assert c["compiled"]["bench"] in {"authz", "workflow", "correlate", "verifier"}
+
+
+def _multitenant_model():
+    """A doc instance reachable on TWO endpoints; owner known; multi-tenant identities."""
+    return {
+        "observations": [
+            {"identity": "alice", "method": "GET", "url": "http://x/api/projects/100/documents/1000",
+             "status": 200, "resp_body": '{"data":{"id":1000,"projectId":100,"ownerId":1}}'},
+            {"identity": "alice", "method": "GET", "url": "http://x/api/documents/1000",
+             "status": 200, "resp_body": '{"data":{"id":1000,"projectId":100,"ownerId":1}}'},
+        ],
+        "resources": {"documents": {"owner_field": "ownerId", "instances": {
+            "1000": {"seen_by": {"alice": 200, "carol": 200}, "provenance": ["obs#0"],
+                     "owner": {"identity": "alice", "confidence": "inferred",
+                               "rule": "owner-field-matches-identity-jwt"}}}}},
+        "endpoints": {"GET /api/documents/{id}": {"resource": "documents"},
+                      "GET /api/projects/{id}/documents/{id}": {"resource": "documents"}},
+        "relations": {"references": [], "produces": []},
+    }
+
+
+MT_IDS = [{"name": "alice", "headers": {"Authorization": "Bearer A"}},
+          {"name": "bob", "headers": {"Authorization": "Bearer B"}},
+          {"name": "carol", "headers": {"Authorization": "Bearer C"}},
+          {"name": "unauth", "headers": {}}]
+
+
+def test_horizontal_emits_one_card_per_distinct_endpoint():
+    cards = hypothesis.generate(_multitenant_model(), identities=MT_IDS, scope_md="s.md")
+    urls = sorted(c["compiled"]["plan"]["targets"][0]["url"]
+                  for c in cards if c["class"] == "horizontal-authz" and "documents:1000" in c["resources"])
+    assert urls == ["http://x/api/documents/1000", "http://x/api/projects/100/documents/1000"]
+
+
+def test_divergent_card_is_compiled_and_runnable():
+    cards = hypothesis.generate(_multitenant_model(), identities=MT_IDS, scope_md="s.md")
+    d = [c for c in cards if c["class"] == "divergent-authz"][0]
+    assert d["executable"] is True and d["compiled"]["bench"] == "authz"
+    tgt_urls = {t["url"] for t in d["compiled"]["plan"]["targets"]}
+    assert len(tgt_urls) == 2
