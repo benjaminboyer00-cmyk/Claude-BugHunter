@@ -57,6 +57,56 @@ def test_horizontal_unconfirmed_when_no_peer_gets_owner_content():
     assert v["verdict"] == "unconfirmed"
 
 
+def _jwt_t(uid, tenant):
+    p = base64.urlsafe_b64encode(
+        json.dumps({"data": {"id": uid, "orgId": tenant}}).encode()).decode().rstrip("=")
+    return "h." + p + ".s"
+
+
+def _tenant_card(url="http://x/api/messages/500"):
+    return {"id": "H1", "class": "horizontal-authz", "title": "t",
+            "compiled": {"bench": "authz", "plan": {
+                "identities": [{"name": "unauth", "headers": {}},
+                               {"name": "userA", "headers": {"Authorization": "Bearer " + _jwt_t(26, "T1")}},
+                               {"name": "userB", "headers": {"Authorization": "Bearer " + _jwt_t(27, "T1")}}],
+                "targets": [{"url": url, "owner": "userA", "allowed": ["userA"]}]}}}
+
+
+MSG_BODY = '{"data":{"id":500,"ownerId":26,"body":"secret"}}'
+
+
+def test_intra_tenant_confirmed_when_resource_is_per_user_isolated():
+    # Same-tenant peer reads the owner's message. The /me listing proves per-user
+    # isolation (owner sees 500, peer does not) -> a real intra-tenant isolation break.
+    def fetch(method, url, headers, body=None):
+        auth = headers.get("Authorization", "")
+        if url.endswith("/api/me/messages"):
+            if auth == "Bearer " + _jwt_t(26, "T1"):
+                return 200, {}, '{"data":[{"id":500}]}'   # owner's own listing has 500
+            return 200, {}, '{"data":[{"id":777}]}'         # peer's own listing lacks 500
+        if auth.startswith("Bearer "):
+            return 200, {}, MSG_BODY                        # both members read the instance
+        return 401, {}, "no"
+    v = review.review_card(_tenant_card(), fetch)
+    assert v["verdict"] == "confirmed"
+    assert v["intra_tenant_isolation"] is True
+    assert v["cross_tenant"] is False
+
+
+def test_intra_tenant_unconfirmed_when_resource_is_shared():
+    # Same-tenant peer reads it, but the /me listing lists 500 for BOTH -> intended
+    # workspace sharing, not an isolation break.
+    def fetch(method, url, headers, body=None):
+        if url.endswith("/api/me/messages"):
+            return 200, {}, '{"data":[{"id":500}]}'         # everyone's listing has 500
+        if headers.get("Authorization", "").startswith("Bearer "):
+            return 200, {}, MSG_BODY
+        return 401, {}, "no"
+    v = review.review_card(_tenant_card(), fetch)
+    assert v["verdict"] == "unconfirmed"
+    assert v.get("same_tenant_only") is True
+
+
 def _wf_card():
     return {"id": "H8", "class": "business-invariant",
             "compiled": {"bench": "workflow", "plan": {"steps": [{

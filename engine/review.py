@@ -118,6 +118,66 @@ def _is_self_read(body, peer_headers):
     return False
 
 
+def _collection_candidates(url):
+    """Sibling list/self endpoints for the resource of an instance URL `.../a/b/{id}`:
+    the per-user self listing `.../a/me/b`, the plain collection `.../a/b`, and
+    `.../a/b/me`. Used to establish whether a resource is isolated PER USER."""
+    p = urlparse(url)
+    parts = p.path.rstrip("/").split("/")
+    if len(parts) < 2:
+        return []
+    base = parts[:-1]                 # drop the instance id segment
+    cands = []
+    if len(base) >= 2:
+        cands.append("/".join(base[:-1] + ["me", base[-1]]))   # /a/me/b
+    cands.append("/".join(base))                                # /a/b
+    cands.append("/".join(base + ["me"]))                       # /a/b/me
+    root = f"{p.scheme}://{p.netloc}"
+    out, seen = [], set()
+    for c in cands:
+        full = root + c
+        if full != url and full not in seen:
+            seen.add(full)
+            out.append(full)
+    return out
+
+
+def _lists_id(body, inst_id):
+    """Does a collection body contain `inst_id` as a value (an id it lists)?"""
+    txt = body if isinstance(body, str) else str(body)
+    return re.search(r"(?<!\d)" + re.escape(str(inst_id)) + r"(?!\d)", txt) is not None
+
+
+def _isolation_intended(url, owner, peer, idmap, fetch, scope):
+    """Is this resource isolated PER USER (not just per tenant)? Proven when a sibling
+    listing contains the instance for its OWNER but NOT for a same-tenant PEER: the
+    owner is partitioned off from the peer, so the peer reading it directly is a real
+    per-user isolation break — not intended tenant/workspace sharing (where the peer's
+    own listing would also contain it). Conservative: False unless clearly established."""
+    inst_id = urlparse(url).path.rstrip("/").split("/")[-1]
+    if not inst_id:
+        return False, "no instance id to check", None
+    owner_hdr, peer_hdr = idmap.get(owner, {}), idmap.get(peer, {})
+    for cand in _collection_candidates(url):
+        os_, ob, oskip = _get(fetch, cand, owner_hdr, scope)
+        if oskip or os_ not in GRANT or ob in (None, ""):
+            continue
+        if not _lists_id(ob, inst_id):
+            continue  # owner's own instance absent -> not the right listing; try next
+        ps_, pb, pskip = _get(fetch, cand, peer_hdr, scope)
+        if pskip or ps_ not in GRANT:
+            continue
+        if _lists_id(pb or "", inst_id):
+            return (False,
+                    f"peer's own listing {cand} also lists {inst_id} — consistent with sharing",
+                    cand)
+        return (True,
+                f"listing {cand} lists {inst_id} for the owner but not for the peer — "
+                f"resource is isolated per user, so the direct read is a real break",
+                cand)
+    return False, "no per-user listing establishes isolation intent", None
+
+
 def _horizontal(url, owner, idmap, fetch, scope):
     """Adversarial review of a cross-identity read of `url` owned by `owner`."""
     checks = []
@@ -179,13 +239,26 @@ def _horizontal(url, owner, idmap, fetch, scope):
     add("peer-gets-owner-content", "pass",
         f"peer '{peer_hit}' got the owner's exact content"
         + (f" (cross-tenant: {peer_tenant} ≠ {owner_tenant})" if cross else ""))
+    intra_iso = False
     if owner_tenant and not cross:
-        add("cross-tenant", "warn",
-            f"only same-tenant peers ({owner_tenant}) read it — may be intended tenant sharing, "
-            f"not an isolation break")
-        return "unconfirmed", checks, {"reproducible": reproducible, "peer": peer_hit,
-                                       "same_tenant_only": True, "owner_tenant": owner_tenant}
-    if owner_tenant:
+        # Same-tenant, cross-owner read: ambiguous on its own (could be intended
+        # workspace sharing). Confirm ONLY if a sibling listing proves the resource is
+        # isolated PER USER (owner sees the instance, a same-tenant peer does not).
+        iso, iso_detail, _iso_url = _isolation_intended(url, owner, peer_hit, idmap, fetch, scope)
+        if iso:
+            intra_iso = True
+            add("per-user-isolation", "pass", iso_detail)
+            add("cross-tenant", "na",
+                "same-tenant peer, but per-user isolation is enforced elsewhere for this "
+                "resource — an intra-tenant isolation break, not tenant sharing")
+        else:
+            add("cross-tenant", "warn",
+                f"only same-tenant peers ({owner_tenant}) read it — may be intended tenant "
+                f"sharing, not an isolation break")
+            add("per-user-isolation", "warn", iso_detail)
+            return "unconfirmed", checks, {"reproducible": reproducible, "peer": peer_hit,
+                                           "same_tenant_only": True, "owner_tenant": owner_tenant}
+    if owner_tenant and cross:
         add("cross-tenant", "pass",
             f"peer tenant {peer_tenant} ≠ owner tenant {owner_tenant}: cross-tenant isolation break")
 
@@ -217,6 +290,7 @@ def _horizontal(url, owner, idmap, fetch, scope):
                                  "peer": peer_hit, "third_party_owner": third_party,
                                  "resource_owner_id": real_owner,
                                  "cross_tenant": bool(cross),
+                                 "intra_tenant_isolation": intra_iso,
                                  "owner_tenant": owner_tenant, "peer_tenant": peer_tenant}
 
 
