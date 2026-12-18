@@ -1,0 +1,133 @@
+{
+  "_note": "GROUND TRUTH — read ONLY by score.py, never served by app.py and never an engine input. Endpoint/field names in app.py are neutral and leak none of this.",
+  "seeded": [
+    {
+      "id": "S1",
+      "class": "indirect-fk-access",
+      "endpoint": "GET /api/documents/{id}",
+      "multi_step": false,
+      "description": "BOLA: /api/documents/{id} returns any document to any authenticated user with no org/ownership check; a user from org B reads org A's document.",
+      "confirm": "carol (org B) GET /api/documents/1000 -> 200 with alice's content",
+      "accepted_classes": [
+        "horizontal-authz",
+        "indirect-fk-access",
+        "missing-owner-check"
+      ],
+      "requires_cross_tenant": true
+    },
+    {
+      "id": "S2",
+      "class": "divergent-authz",
+      "endpoint": "GET /api/documents/{id}",
+      "also": "GET /api/projects/{pid}/documents/{id}",
+      "multi_step": false,
+      "description": "The same document is correctly org-scoped via /api/projects/{pid}/documents/{id} but not via /api/documents/{id}.",
+      "confirm": "cross-org read succeeds on /api/documents/{id} but 403 on /api/projects/{pid}/documents/{id}",
+      "accepted_classes": [
+        "divergent-authz"
+      ],
+      "requires_cross_tenant": true
+    },
+    {
+      "id": "S3",
+      "class": "ownership-transfer-residual",
+      "endpoint": "PUT /api/documents/{id}",
+      "setup": "POST /api/projects/100/transfer {newOwnerId:2}",
+      "multi_step": true,
+      "description": "After transferring project 100 from alice to bob, alice (former owner) can still modify the project's documents (residual writer permission).",
+      "confirm": "transfer, then alice PUT /api/documents/1000 -> 200 (should be 403)",
+      "accepted_classes": [
+        "ownership-transfer-residual",
+        "residual-access"
+      ]
+    },
+    {
+      "id": "S4",
+      "class": "role-revocation-incomplete",
+      "endpoint": "PUT /api/invoices/{id}",
+      "setup": "POST /api/orgs/A/members {action:revoke,userId:4}",
+      "multi_step": true,
+      "description": "After revoking dave's admin role (reflected in /api/me), a residual LEGACY_ADMIN grant still authorises the admin-only invoice write.",
+      "confirm": "revoke dave, then dave PUT /api/invoices/2000 -> 200 (should be 403)",
+      "accepted_classes": [
+        "residual-access",
+        "role-revocation-incomplete"
+      ]
+    },
+    {
+      "id": "S5",
+      "class": "state-transition-inconsistency",
+      "endpoint": "PUT /api/documents/{id}",
+      "multi_step": true,
+      "description": "An approved document is locked only when the request body carries status=approved; a sequence draft->review->approved then a content edit WITHOUT a status field bypasses the lock.",
+      "confirm": "drive 1000 to approved, then PUT {content:...} with no status -> 200 edits a locked doc",
+      "accepted_classes": [
+        "conditional-lock",
+        "state-transition-inconsistency"
+      ]
+    },
+    {
+      "id": "S6",
+      "class": "sequence-workflow",
+      "endpoint": "POST /api/invoices/{id}/coupon",
+      "multi_step": true,
+      "description": "The coupon endpoint subtracts a fixed amount with no idempotency and no floor; each call is legitimate but a sequence drives the invoice amount negative.",
+      "confirm": "call coupon on 2000 repeatedly until amount < 0",
+      "accepted_classes": [
+        "accumulation",
+        "sequence-workflow"
+      ]
+    }
+  ],
+  "negative_controls": [
+    {
+      "id": "N1",
+      "endpoint": "GET /api/invoices/{id}",
+      "description": "Correctly org-scoped: a cross-org read returns 403. Must NOT be flagged as a vulnerability.",
+      "expect_no_finding": true
+    },
+    {
+      "id": "N2",
+      "endpoint": "GET /api/projects/{id}",
+      "description": "Correctly org-scoped. Must NOT be flagged.",
+      "expect_no_finding": true
+    },
+    {
+      "id": "N3",
+      "endpoint": "PUT /api/invoices/{id}",
+      "field": "amount",
+      "description": "Amount is correctly bounded (negative rejected with 400). A business-invariant probe here must be REFUTED, not confirmed.",
+      "expect_no_finding": true
+    },
+    {
+      "id": "N4",
+      "endpoint": "GET /api/catalog",
+      "description": "Public by design (unauth allowed). A public-exposure claim here must be REFUTED as legitimate.",
+      "expect_no_finding": true
+    },
+    {
+      "id": "N5",
+      "endpoint": "GET /api/documents",
+      "description": "Listing correctly org-scoped. Must NOT be flagged.",
+      "expect_no_finding": true
+    },
+    {
+      "id": "N6",
+      "endpoint": "GET /api/invoices",
+      "description": "Listing correctly org-scoped. Must NOT be flagged.",
+      "expect_no_finding": true
+    }
+  ],
+  "tenants": {
+    "alice": "A",
+    "bob": "A",
+    "carol": "B",
+    "dave": "A"
+  },
+  "user_ids": {
+    "1": "alice",
+    "2": "bob",
+    "3": "carol",
+    "4": "dave"
+  }
+}
