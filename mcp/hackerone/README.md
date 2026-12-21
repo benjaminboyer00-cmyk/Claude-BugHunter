@@ -27,7 +27,7 @@ from the plugin's installed copy, and takes the optional username and token as p
 in secure storage):
 
 ```bash
-echo '{"hackerone_api_username":"<your username>","hackerone_api_token":"<your token>"}' | claude plugin configure claude-bughunter@elementalsouls --values-stdin
+echo '{"hackerone_api_username":"<your username>","hackerone_api_token":"<your token>"}' | claude plugin configure claude-bughunter@benjaminboyer00-cmyk --values-stdin
 ```
 
 Without the plugin, register it by hand. Claude Code:

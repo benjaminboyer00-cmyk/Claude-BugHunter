@@ -1537,11 +1537,11 @@ fetch this file on its own:
 
 ```bash
 # Plugin (recommended)
-/plugin marketplace add elementalsouls/Claude-BugHunter
-/plugin install claude-bughunter@elementalsouls
+/plugin marketplace add benjaminboyer00-cmyk/Claude-BugHunter
+/plugin install claude-bughunter@benjaminboyer00-cmyk
 
 # or clone + run the installer
-git clone https://github.com/elementalsouls/Claude-BugHunter.git
+git clone https://github.com/benjaminboyer00-cmyk/Claude-BugHunter.git
 cd Claude-BugHunter && bash scripts/install.sh
 ```
 

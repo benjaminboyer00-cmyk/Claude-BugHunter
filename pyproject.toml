@@ -18,8 +18,8 @@ dependencies = []
 http = ["requests"]
 
 [project.urls]
-Homepage = "https://github.com/elementalsouls/Claude-BugHunter"
-Documentation = "https://github.com/elementalsouls/Claude-BugHunter/blob/main/docs/cbh-cli.md"
+Homepage = "https://github.com/benjaminboyer00-cmyk/Claude-BugHunter"
+Documentation = "https://github.com/benjaminboyer00-cmyk/Claude-BugHunter/blob/main/docs/cbh-cli.md"
 
 [project.scripts]
 cbh = "cbh.cli:main"

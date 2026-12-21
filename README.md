@@ -4,6 +4,14 @@
 
 > A self-contained Claude skill bundle for bug hunting and external red-team work · **88 skills** · 17 slash commands · **681 disclosed-report patterns** (633 now individually cited & auditable) across 24 core vulnerability classes · enterprise identity + infrastructure attack matrices · engagement-folder scaffolding · Burp MCP integration · battle-tested across authorized red-team and bug-hunting engagements, plus public training platforms (DVWA, OWASP Juice Shop, Hacker101, testphp.vulnweb.com).
 
+> **Fork notice.** This repository is a personal fork maintained at
+> **[benjaminboyer00-cmyk/Claude-BugHunter](https://github.com/benjaminboyer00-cmyk/Claude-BugHunter)**.
+> The install/clone/package links below point to this fork. The original project, its author
+> credit and its sister project [Claude-OSINT](https://github.com/elementalsouls/Claude-OSINT)
+> remain **[elementalsouls/Claude-BugHunter](https://github.com/elementalsouls/Claude-BugHunter)**;
+> upstream authorship is retained below. This fork adds the deterministic reasoning engine
+> (`engine/`, see [docs/iterations/](docs/iterations/)).
+
 Built by **[Sachin Sharma](https://www.linkedin.com/in/sachinsharma8080/)** — Bug Hunting & GenAI Security Research.
 
 <p align="center">
@@ -47,8 +55,8 @@ All triggered automatically by topic — describe what you're testing in plain E
 **Option A — install as a Claude Code plugin (recommended).** From inside Claude Code:
 
 ```text
-/plugin marketplace add elementalsouls/Claude-BugHunter
-/plugin install claude-bughunter@elementalsouls
+/plugin marketplace add benjaminboyer00-cmyk/Claude-BugHunter
+/plugin install claude-bughunter@benjaminboyer00-cmyk
 ```
 
 All 87 skills + 17 commands load namespaced under `claude-bughunter:` and update when you bump the plugin version — no files copied into `~/.claude/`.
@@ -58,7 +66,7 @@ All 87 skills + 17 commands load namespaced under `claude-bughunter:` and update
 **Option B — copy install (no plugin system / pin to a clone):**
 
 ```bash
-git clone https://github.com/elementalsouls/Claude-BugHunter.git
+git clone https://github.com/benjaminboyer00-cmyk/Claude-BugHunter.git
 cd Claude-BugHunter
 ```
 
@@ -80,7 +88,7 @@ Both copy the skills + commands into `~/.claude/` (macOS/Linux) or `%USERPROFILE
 | **B — copy install** | ✅ copied into `~/.claude/` | ✅ from the clone | ✅ from the clone |
 
 The plugin is the fastest path to the skills + slash commands. The terminal-native
-`cbh` runner installs standalone — `pipx install claude-bughunter` (or `pipx install git+https://github.com/elementalsouls/Claude-BugHunter` for the tip of main)
+`cbh` runner installs standalone — `pipx install claude-bughunter` (or `pipx install git+https://github.com/benjaminboyer00-cmyk/Claude-BugHunter` for the tip of main)
 — so plugin users can add it without a full clone (see [`cbh` CLI](docs/cbh-cli.md)).
 The `hunt` engagement scaffolder ships with the clone (Option B).
 
@@ -134,7 +142,7 @@ pwsh ./scripts/install.ps1 -All -BurpMcp
 
 ## Star History
 
-<a href="https://github.com/elementalsouls/Claude-BugHunter/stargazers">
+<a href="https://github.com/benjaminboyer00-cmyk/Claude-BugHunter/stargazers">
  <picture>
    <source media="(prefers-color-scheme: dark)" srcset="assets/star-history-dark.svg" />
    <source media="(prefers-color-scheme: light)" srcset="assets/star-history-light.svg" />

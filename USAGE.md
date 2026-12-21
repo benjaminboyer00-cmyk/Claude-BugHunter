@@ -42,7 +42,7 @@ Open your terminal. Copy-paste the block for your platform:
 # macOS / Linux
 # 1. Get the bundle
 mkdir -p ~/security-research && cd ~/security-research
-git clone https://github.com/elementalsouls/Claude-BugHunter.git
+git clone https://github.com/benjaminboyer00-cmyk/Claude-BugHunter.git
 cd Claude-BugHunter
 
 # 2. Install (copies 88 skills + 17 commands into Claude Code)
@@ -60,7 +60,7 @@ hunt
 # 1. Get the bundle
 New-Item -ItemType Directory -Force -Path "$HOME\security-research"
 cd "$HOME\security-research"
-git clone https://github.com/elementalsouls/Claude-BugHunter.git
+git clone https://github.com/benjaminboyer00-cmyk/Claude-BugHunter.git
 cd Claude-BugHunter
 
 # 2. Install (copies 88 skills + 17 commands into Claude Code)
@@ -129,7 +129,7 @@ For example, when you find Juice Shop's `/api/users` endpoint with an `id` param
 
 ### Where to ask for help
 
-- The bundle author: [GitHub Issues](https://github.com/elementalsouls/Claude-BugHunter/issues)
+- The bundle author: [GitHub Issues](https://github.com/benjaminboyer00-cmyk/Claude-BugHunter/issues)
 - HackerOne's bug-bounty Hacker Slack
 - Bugcrowd's Discord
 - Reddit r/bugbounty (read first, search second, ask last)
