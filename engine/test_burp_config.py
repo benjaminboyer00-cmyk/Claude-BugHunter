@@ -34,3 +34,21 @@ class BurpConfigTests(unittest.TestCase):
             command = self.command(path)
         self.assertEqual(command[command.index("--mcp-config") + 1], str(path))
         self.assertIn("mcp__burp__send_http1_request", command[command.index("--allowedTools") + 1])
+
+
+import os as _os  # audit round 2: run_agent now refuses an UNCONFINED autonomous launch;
+_PRIOR_ISO = {}
+
+
+def setUpModule():
+    # these tests mock subprocess and exercise result parsing, not network policy — declare
+    # an isolated context so the mandatory-isolation gate does not block the mocked launch.
+    _PRIOR_ISO["v"] = _os.environ.get("CBH_AGENT_ISOLATED")
+    _os.environ["CBH_AGENT_ISOLATED"] = "1"
+
+
+def tearDownModule():
+    if _PRIOR_ISO.get("v") is None:
+        _os.environ.pop("CBH_AGENT_ISOLATED", None)
+    else:
+        _os.environ["CBH_AGENT_ISOLATED"] = _PRIOR_ISO["v"]

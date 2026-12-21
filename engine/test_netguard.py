@@ -99,3 +99,46 @@ def test_classify_host():
     assert netguard.classify_host("http://10.0.0.1/")["loopback"] is False
     assert netguard.classify_host("http://169.254.1.1/")["link_local"] is True
     assert netguard.classify_host("http://example.com/")["is_ip"] is False
+
+
+# ------------------------------------------- audit round 2 P0: recon policy + rebinding
+def test_recon_allows_public_source_blocks_internal():
+    assert netguard.authorize_recon("https://crt.sh/?q=x", None)[0] is True
+    assert netguard.authorize_recon("http://169.254.169.254/latest/meta-data", None)[0] is False
+    assert netguard.authorize_recon("http://10.0.0.5/x", None)[0] is False      # private, no scope
+    assert netguard.authorize_recon("http://[ff02::1]/x", None)[0] is False     # multicast
+    assert netguard.authorize_recon("ftp://a/b", None)[0] is False
+
+
+def test_recon_enforces_scope_when_present():
+    s = _Scope(["good.test"])
+    assert netguard.authorize_recon("http://good.test/x", s)[0] is True
+    assert netguard.authorize_recon("http://bad.test/x", s)[0] is False
+
+
+def test_resolve_and_check_ip_literal_passthrough():
+    ok, why, ips = netguard.resolve_and_check("93.184.216.34")
+    assert ok is True and why == "ip-literal" and ips == ["93.184.216.34"]
+
+
+def test_resolve_and_check_blocks_rebinding_to_metadata(monkeypatch):
+    # a hostname that resolves to the cloud-metadata address must be refused
+    monkeypatch.setattr(netguard.socket, "getaddrinfo",
+                        lambda h, p: [(2, 1, 6, "", ("169.254.169.254", 0))])
+    ok, why, ips = netguard.resolve_and_check("rebind.evil.test")
+    assert ok is False and why.startswith("resolves-to-internal")
+
+
+def test_resolve_and_check_blocks_rebinding_to_private_without_optin(monkeypatch):
+    monkeypatch.setattr(netguard.socket, "getaddrinfo",
+                        lambda h, p: [(2, 1, 6, "", ("10.1.2.3", 0))])
+    assert netguard.resolve_and_check("internal.evil.test", allow_private=False)[0] is False
+    assert netguard.resolve_and_check("internal.evil.test", allow_private=True)[0] is True
+
+
+def test_resolve_and_check_unresolved_is_not_a_block(monkeypatch):
+    import socket as _s
+    def _boom(h, p):
+        raise _s.gaierror("nxdomain")
+    monkeypatch.setattr(netguard.socket, "getaddrinfo", _boom)
+    assert netguard.resolve_and_check("does-not-exist.test")[0] is True   # connection will fail naturally

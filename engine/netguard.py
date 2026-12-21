@@ -17,6 +17,7 @@ netguard adds the universal pre-checks that must hold whatever the caller did:
 Pure, stdlib-only, Python 3.9+. Deterministic. No network I/O here.
 """
 import ipaddress
+import socket
 from urllib.parse import urlsplit
 
 HTTP_SCHEMES = ("http", "https")
@@ -95,6 +96,78 @@ def authorize_url(url, scope, allow_private_lab=False):
     return False, "no-scope:remote-refused"
 
 
+def authorize_recon(url, scope=None):
+    """Policy for recon/HTTP-GET traffic, which legitimately hits EXTERNAL sources
+    (crt.sh, Wayback, …) as well as discovered target hosts. Returns (ok, reason).
+
+    Always refused: non-http scheme, userinfo in the authority, malformed URL, and any
+    internal-only destination (link-local incl. 169.254.169.254 cloud metadata, and
+    multicast) — this blocks SSRF-to-internal via a recon source. With a scope loaded,
+    membership is enforced (deny-wins). With no scope, a public source or a loopback lab
+    is allowed but an RFC-1918 private host is refused (it may be an internal network)."""
+    ok, why = validate_url(url)
+    if not ok:
+        return False, why
+    cls = classify_host(url)
+    if cls["link_local"] or cls["multicast"]:
+        return False, "internal-destination-refused"
+    if scope is not None:
+        try:
+            return bool(scope.in_scope_host(url)), "scope"
+        except Exception as e:
+            return False, f"scope-error:{type(e).__name__}"
+    if cls["private"]:
+        return False, "no-scope:private-refused"
+    return True, "recon-allowed"   # public source or loopback lab
+
+
+def _ip_is_disallowed(ip, allow_private, allow_loopback):
+    """An address that must never be the target of a validated request unless explicitly
+    allowed: link-local (incl. 169.254.169.254 metadata), multicast, reserved, and
+    private/loopback when not permitted."""
+    if ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+        return True
+    if ip.is_loopback and not allow_loopback:
+        return True
+    if ip.is_private and not ip.is_loopback and not allow_private:
+        return True
+    return False
+
+
+def resolve_and_check(host, allow_private=False, allow_loopback=True):
+    """Anti-DNS-rebinding: resolve a host NAME and refuse if ANY resolved address is an
+    internal/metadata destination that policy does not permit. Returns (ok, reason, ips).
+
+    This performs DNS I/O and is therefore called by the transport at send time, never by
+    the pure authorize_* functions. An IP literal is returned as-is (no lookup). A
+    resolution failure is NOT treated as a block (the connection will simply fail), so a
+    transient DNS error cannot mask a real finding — the goal is to catch a name that
+    resolves to an internal address, closing the rebinding-to-internal vector. Full
+    connect-time pinning (guaranteeing the socket hits the validated IP) requires the
+    egress proxy; see docs/SECURITY-NETWORK.md."""
+    host = (host or "").strip("[]")
+    if not host:
+        return False, "no-host", []
+    try:
+        ipaddress.ip_address(host)
+        return True, "ip-literal", [host]          # already an IP: no DNS to rebind
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except (socket.gaierror, OSError):
+        return True, "unresolved", []              # let the connection fail naturally
+    ips = sorted({i[4][0] for i in infos})
+    for addr in ips:
+        try:
+            ip = ipaddress.ip_address(addr)
+        except ValueError:
+            continue
+        if _ip_is_disallowed(ip, allow_private, allow_loopback):
+            return False, f"resolves-to-internal:{addr}", ips
+    return True, "resolved-ok", ips
+
+
 def authorize_request(url, method, scope, allow_intrusive=False, allow_private_lab=False):
     """Full per-request decision: structural + scope + method. Returns (ok, reason).
     A mutating method is refused unless allow_intrusive. Must be called BEFORE sending."""
@@ -132,4 +205,11 @@ if __name__ == "__main__":  # offline self-test
     assert authorize_url("http://good.test/x", _S())[0] is True
     assert authorize_url("http://bad.test/x", _S())[0] is False
     assert authorize_url("http://u:p@good.test/x", _S())[0] is False     # userinfo refused pre-scope
+    # recon policy: external public source allowed, internal/metadata refused
+    assert authorize_recon("https://crt.sh/?q=x", None)[0] is True
+    assert authorize_recon("http://169.254.169.254/latest/meta-data", None)[0] is False
+    assert authorize_recon("http://10.0.0.5/x", None)[0] is False        # private, no scope
+    assert authorize_recon("http://127.0.0.1:8000/x", None)[0] is True   # loopback lab
+    assert authorize_recon("http://good.test/x", _S())[0] is True
+    assert authorize_recon("http://bad.test/x", _S())[0] is False
     print("netguard self-test OK")

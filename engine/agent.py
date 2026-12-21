@@ -52,16 +52,23 @@ def run_agent(task, skills_on=False, model="claude-sonnet-4-6", max_turns=40, ti
     # process cannot gate. Make the protection status explicit; never present the mode as
     # scope-safe when egress is unconfined. Refuse outright if the operator demands it.
     isolated, how = network_isolation_status()
-    require = os.environ.get("CBH_AGENT_REQUIRE_ISOLATION", "").lower() in ("1", "true", "yes")
+    # §1.6 / audit round 2 P0: isolation is MANDATORY for an active autonomous run. The
+    # agent's curl/python3/openssl/Burp MCP cannot be gated by this process, so without a
+    # confined environment we REFUSE to launch by default. An operator on an isolated lab
+    # can opt out explicitly with CBH_AGENT_ALLOW_UNCONFINED=1 (the run is then marked
+    # NOT scope-safe). CBH_AGENT_REQUIRE_ISOLATION is kept as an alias that forces refusal.
+    allow_unconfined = os.environ.get("CBH_AGENT_ALLOW_UNCONFINED", "").lower() in ("1", "true", "yes")
+    force_require = os.environ.get("CBH_AGENT_REQUIRE_ISOLATION", "").lower() in ("1", "true", "yes")
+    if not isolated and (force_require or not allow_unconfined):
+        return {"result": "", "error": f"network-isolation-unavailable:{how}; "
+                "refusing unconfined autonomous run (set CBH_AGENT_ALLOW_UNCONFINED=1 for "
+                "an isolated lab, or provide CBH_AGENT_NETNS / CBH_EGRESS_PROXY / "
+                "CBH_AGENT_ISOLATED)", "scope_safe": False, "duration_s": 0.0}
     if not isolated:
-        if require:
-            return {"result": "", "error": f"network-isolation-unavailable:{how}",
-                    "scope_safe": False, "duration_s": 0.0}
         print("[agent] WARNING: autonomous agent network egress is NOT confined "
-              f"(isolation={how}). curl/python3/openssl/Burp MCP can reach ANY host — this "
-              "mode is NOT scope-safe. Run under a network namespace / container / egress "
-              "firewall, or set CBH_AGENT_REQUIRE_ISOLATION=1 to refuse unconfined runs. "
-              "Scope is enforced only as a post-hoc audit here, not prevented.",
+              f"(isolation={how}) and CBH_AGENT_ALLOW_UNCONFINED is set. curl/python3/"
+              "openssl/Burp MCP can reach ANY host — this run is NOT scope-safe. Scope is "
+              "enforced only as a post-hoc audit here, not prevented.",
               file=__import__("sys").stderr)
 
     env = dict(os.environ)

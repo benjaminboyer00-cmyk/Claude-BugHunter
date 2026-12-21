@@ -176,12 +176,47 @@ def detect_burp() -> str | None:
     return None
 
 
+_HTTP_GET_GUARD = None
+
+
+def _http_get_guard():
+    """Shared guard (rate limit + circuit breaker + audit journal) for http_get, so recon
+    and every other GET path share the same central throttle/journal as the transports."""
+    global _HTTP_GET_GUARD
+    if _HTTP_GET_GUARD is None:
+        _HTTP_GET_GUARD = _HttpGuard(rate=_http_rate_default())
+    return _HTTP_GET_GUARD
+
+
 def http_get(url: str, timeout: int = 5, headers: dict | None = None,
-             *, follow_redirects: bool = True) -> tuple[int, dict, str]:
+             *, follow_redirects: bool = True, scope=None) -> tuple[int, dict, str]:
     """Stdlib HTTP GET returning (status_code, headers_dict, body_str). Routes
     through the configured proxy (e.g. Burp) if `configure_http_proxy()` was
     called. Set follow_redirects=False to observe the first response.
-    Returns (0, {}, error_msg) on failure."""
+    Returns (0, {}, error_msg) on failure.
+
+    Every GET is authorised by netguard's recon policy BEFORE being sent: non-http
+    schemes, userinfo, and internal destinations (link-local/metadata/multicast) are
+    refused; when `scope` is given, scope membership is enforced; a request is then
+    rate-limited, circuit-broken and journalled through the shared guard. If netguard
+    cannot be imported, the call is fail-closed (only loopback is allowed)."""
+    ng = _load_netguard()
+    guard = _http_get_guard()
+    if ng is not None:
+        ok, why = ng.authorize_recon(url, scope)
+        if not ok:
+            guard.blocked("GET", url, why)
+            return 0, {}, f"refused by network policy: {why}"
+        rok, rwhy, _ = ng.resolve_and_check(urllib.parse.urlparse(url).hostname or "",
+                                            allow_private=(scope is not None))
+        if not rok:
+            guard.blocked("GET", url, rwhy)
+            return 0, {}, f"refused by network policy: {rwhy}"
+    elif not _is_loopback_url(url):
+        return 0, {}, "refused: netguard unavailable (fail-closed)"
+    if not guard.before(url):
+        guard.blocked("GET", url, "circuit-open")
+        return 0, {}, "refused: host circuit open"
     req = urllib.request.Request(url, headers=headers or {})
     req.cbh_follow_redirects = follow_redirects
     if _HTTP_OPENER is not None:
@@ -193,6 +228,7 @@ def http_get(url: str, timeout: int = 5, headers: dict | None = None,
     try:
         with open_request(req, timeout=timeout) as r:
             body = r.read().decode("utf-8", errors="replace")
+            guard.after("GET", url, r.status)
             return r.status, dict(r.headers), body
     except urllib.error.HTTPError as e:
         try:
@@ -200,8 +236,10 @@ def http_get(url: str, timeout: int = 5, headers: dict | None = None,
                 body = e.read().decode("utf-8", errors="replace")
         except Exception:
             body = ""
+        guard.after("GET", url, e.code)
         return e.code, dict(e.headers or {}), body
     except Exception as e:
+        guard.after("GET", url, 0)
         return 0, {}, str(e)
 
 
@@ -1234,14 +1272,18 @@ def _make_authz_fetch(scope=None, allow_intrusive=False, timeout=8, max_body=200
 
     def fetch(method, url, headers):
         m = (method or "GET").upper()
-        if ng is not None:
-            ok, why = ng.authorize_request(url, m, scope, allow_intrusive=allow_intrusive,
-                                           allow_private_lab=allow_private_lab)
-            if not ok:
-                guard.blocked(m, url, why)
-                return 0, {}, ""   # refused by network policy — never sent
-        elif m not in _AUTHZ_SAFE and not allow_intrusive:
-            return 0, {}, ""
+        if ng is None:
+            return 0, {}, ""   # fail-closed: no network policy module -> no request
+        ok, why = ng.authorize_request(url, m, scope, allow_intrusive=allow_intrusive,
+                                       allow_private_lab=allow_private_lab)
+        if not ok:
+            guard.blocked(m, url, why)
+            return 0, {}, ""   # refused by network policy — never sent
+        rok, rwhy, _ = ng.resolve_and_check(urllib.parse.urlparse(url).hostname or "",
+                                            allow_private=allow_private_lab)
+        if not rok:
+            guard.blocked(m, url, rwhy)
+            return 0, {}, ""   # host name resolves to an internal address (rebinding)
         if not guard.before(url):
             guard.blocked(m, url, "circuit-open")
             return 0, {}, ""   # host circuit open (repeated 0/429/5xx)
@@ -1561,19 +1603,18 @@ def _make_workflow_fetch(scope=None, allow_intrusive=False, timeout=8, max_body=
 
     def fetch(method, url, headers, body):
         m = (method or "GET").upper()
-        if ng is not None:
-            ok, why = ng.authorize_request(url, m, scope, allow_intrusive=allow_intrusive,
-                                           allow_private_lab=allow_private_lab)
-            if not ok:
-                guard.blocked(m, url, why)
-                return 0, {}, ""   # refused by network policy — never sent
-        else:
-            if scope is not None and not scope.in_scope_host(url):
-                return 0, {}, ""
-            if m not in _AUTHZ_SAFE and not allow_intrusive:
-                return 0, {}, ""
-            if scope is None and m not in _AUTHZ_SAFE and not _is_lab_host_url(url):
-                return 0, {}, ""
+        if ng is None:
+            return 0, {}, ""   # fail-closed: no network policy module -> no request
+        ok, why = ng.authorize_request(url, m, scope, allow_intrusive=allow_intrusive,
+                                       allow_private_lab=allow_private_lab)
+        if not ok:
+            guard.blocked(m, url, why)
+            return 0, {}, ""   # refused by network policy — never sent
+        rok, rwhy, _ = ng.resolve_and_check(urllib.parse.urlparse(url).hostname or "",
+                                            allow_private=allow_private_lab)
+        if not rok:
+            guard.blocked(m, url, rwhy)
+            return 0, {}, ""   # host name resolves to an internal address (rebinding)
         if not guard.before(url):
             guard.blocked(m, url, "circuit-open")
             return 0, {}, ""   # host circuit open (repeated 0/429/5xx)
