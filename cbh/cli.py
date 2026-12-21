@@ -1423,6 +1423,8 @@ class _HttpGuard:
         self._breakers = {}      # host -> CircuitBreaker
         self._lock = threading.Lock()   # serialises slot reservation + breaker state
         self._seq = 0            # per-request id for the journal
+        self._log_required = os.environ.get("CBH_HTTP_LOG_REQUIRED", "").lower() in ("1", "true", "yes")
+        self._log_broken = False
         if self.log_path:
             self._setup_log()
 
@@ -1430,7 +1432,7 @@ class _HttpGuard:
         """Create the journal with restrictive perms (0600) and verify it is writable
         before any request. If CBH_HTTP_LOG_REQUIRED is set and it is not, refuse to run
         the network phase rather than silently dropping audit events (§6.3)."""
-        required = os.environ.get("CBH_HTTP_LOG_REQUIRED", "").lower() in ("1", "true", "yes")
+        required = self._log_required
         try:
             fd = os.open(self.log_path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
             os.close(fd)
@@ -1451,8 +1453,14 @@ class _HttpGuard:
         try:
             with open(self.log_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(event) + "\n")
-        except OSError:
-            pass
+        except OSError as e:
+            # §6.3 fail-closed: if a mandatory audit log becomes unwritable at runtime,
+            # latch a broken flag so before() refuses every subsequent request. A
+            # best-effort log merely drops the event.
+            if self._log_required and not self._log_broken:
+                self._log_broken = True
+                print(f"[http-guard] MANDATORY audit log {self.log_path!r} became "
+                      f"unwritable ({e}); refusing further network requests.", file=sys.stderr)
 
     @staticmethod
     def _host(url):
@@ -1463,6 +1471,8 @@ class _HttpGuard:
         Thread-safe: concurrent workers reserve distinct, interval-spaced slots for the
         same host under a lock, so no combination of threads can exceed CBH_HTTP_RATE.
         Different hosts stay independent, and the actual sleep happens outside the lock."""
+        if self._log_required and self._log_broken:
+            return False   # fail-closed: mandatory audit log is unavailable
         host = self._host(url)
         with self._lock:
             cb = self._breakers.get(host)

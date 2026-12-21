@@ -553,7 +553,8 @@ def _conditional_lock(plan, idmap, fetch, scope, allow_intrusive):
     if bs in GRANT and persisted:
         add("lock-bypassed", "pass", f"omitting {sfield} accepted the edit ({bs}) and {cfield} persisted")
         return "confirmed", checks, {"status_field": sfield, "terminal": terminal,
-                                     "content_field": cfield, "impact_demonstrated": True}
+                                     "content_field": cfield, "written_field": cfield,
+                                     "written_value": bypass_val, "impact_demonstrated": True}
     add("lock-bypassed", "fail", f"omitting {sfield} -> {bs}, persisted={persisted}")
     return "refuted", checks, {"legitimate_explanation": "the lock holds when the field is omitted"}
 

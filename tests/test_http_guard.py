@@ -140,3 +140,20 @@ def test_concurrent_journal_is_valid_jsonl():
     assert len(lines) == 20
     for l in lines:
         _json.loads(l)                            # every line parses
+
+
+def test_mandatory_log_fail_closed_when_write_breaks_at_runtime():
+    import os
+    logf = os.path.join("/tmp/claude-1000/s/391830955263/scratchpad", "mand_log.jsonl")
+    if os.path.exists(logf):
+        os.remove(logf)
+    os.environ["CBH_HTTP_LOG_REQUIRED"] = "1"
+    try:
+        g = cli._HttpGuard(rate=None, log_path=logf)
+        assert g.before("http://127.0.0.1/x") is True          # healthy
+        g.log_path = "/tmp/claude-1000/s/391830955263/scratchpad"                                       # a directory -> writes now fail
+        g.after("GET", "http://127.0.0.1/x", 200)              # _journal OSError -> latch broken
+        assert g._log_broken is True
+        assert g.before("http://127.0.0.1/x") is False         # fail-closed: refuse further sends
+    finally:
+        os.environ.pop("CBH_HTTP_LOG_REQUIRED", None)

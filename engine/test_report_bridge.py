@@ -78,8 +78,10 @@ class TestBridgeFidelity(unittest.TestCase):
 class TestCVSS(unittest.TestCase):
     def test_partial_vector_only_grounded_metrics(self):
         vec, j = rb.propose_cvss_base(_finding(authed=True), _finding(authed=True)["poc"])
-        self.assertEqual(vec, "AV:N/AC:L/PR:L/UI:N/S:U/C:?/I:?/A:?")
+        # authenticated, but privilege level is NOT established by auth alone -> PR left to score
+        self.assertEqual(vec, "AV:N/AC:L/PR:?/UI:N/S:U/C:?/I:?/A:?")
         self.assertTrue(any("C:?" in x for x in j))
+        self.assertTrue(any("niveau de privilège n'est pas établi" in x for x in j))
 
     def test_unauth_step_is_pr_n(self):
         f = _finding(authed=False)

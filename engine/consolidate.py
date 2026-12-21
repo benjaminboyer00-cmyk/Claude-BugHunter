@@ -247,11 +247,39 @@ _JSON_SECRET = re.compile(r'("(?:' + _SECRET_FIELDS + r')"\s*:\s*")([^"]*)(")', 
 _PARAM_SECRET = re.compile(r'(?i)(\b(?:' + _SECRET_FIELDS + r'|code)=)([^&\s"\'<>]+)')
 
 
+# a path SEGMENT that is a reset/invite/verify token (keyword then an opaque segment),
+# or an opaque high-entropy segment on its own (long base64url/hex) — tokens live in paths too.
+_PATH_TOKEN_KEYWORD = re.compile(
+    r"(?i)/(reset|invite|verify|confirm|activate|token|magic|unlock|signup|oob)(/|=)([A-Za-z0-9._\-]{8,})")
+_PATH_OPAQUE_SEG = re.compile(r"/([A-Za-z0-9_\-]{24,})(?=/|$)")
+
+
 def redact_url(url):
-    """Mask secret-bearing query parameters in a URL, keep the path/structure."""
+    """Mask secrets in a URL while keeping its structure: sensitive query parameters
+    (decoded names, so URL-encoded names like access%5Ftoken are caught too), credentials
+    in the authority, JWTs, and token-bearing path segments (reset/invite/verify/… links
+    and long opaque segments). Keeps benign params and the path shape for analysis."""
     if not url:
         return url
-    return _PARAM_SECRET.sub(r"\1<redacted-param>", url)
+    from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode  # noqa: PLC0415
+    try:
+        p = urlsplit(url)
+    except ValueError:
+        return _PARAM_SECRET.sub(r"\1<redacted-param>", url)
+    netloc = p.hostname or ""                    # built from hostname -> userinfo dropped
+    if p.port:
+        netloc = f"{netloc}:{p.port}"
+    # query: redact by DECODED parameter name (handles percent-encoded names)
+    pairs = parse_qsl(p.query, keep_blank_values=True)
+    red_q = [(k, "<redacted-param>" if (_norm_field(k) in _SECRET_FIELD_NAMES
+                                        or _norm_field(k) == "code") else v) for k, v in pairs]
+    query = urlencode(red_q, safe="<>/")   # keep '/' in values readable for analysis
+    # path: redact token-bearing segments
+    path = _PATH_TOKEN_KEYWORD.sub(r"/\1\2<redacted-token>", p.path or "")
+    path = _PATH_OPAQUE_SEG.sub("/<redacted-token>", path)
+    path = _JWT.sub("<redacted-jwt>", path)
+    out = urlunsplit((p.scheme, netloc, path, query, ""))   # fragment dropped
+    return out
 
 
 def _id_label(headers, id_by_auth):
@@ -261,10 +289,31 @@ def _id_label(headers, id_by_auth):
     return "unauth"
 
 
+# header names that are safe to keep verbatim even though they match a sensitive substring
+_SAFE_HDRS = frozenset({"x-request-id", "x-correlation-id", "x-trace-id", "x-traceid",
+                        "x-amzn-trace-id", "traceparent", "x-b3-traceid"})
+# substrings that mark a header value as a credential/secret
+_SECRET_HDR_HINTS = ("authorization", "authentication", "auth", "token", "secret", "apikey",
+                     "api-key", "cookie", "session", "csrf", "xsrf", "credential", "bearer")
+
+
+def _is_secret_header(name):
+    low = (name or "").lower()
+    if low in _SAFE_HDRS:
+        return False
+    if low in _SECRET_HDRS:
+        return True
+    norm = re.sub(r"[^a-z0-9]", "", low)
+    return any(h.replace("-", "") in norm for h in _SECRET_HDR_HINTS)
+
+
 def redact_headers(headers, id_by_auth):
+    """Redact credential-bearing headers by CLASSIFICATION (any name hinting at auth/
+    token/secret/key/cookie/session/csrf), not a fixed list; benign trace/correlation
+    headers are kept. Authorization keeps an identity placeholder for replay (§7.1)."""
     out = {}
     for k, v in (headers or {}).items():
-        if k.lower() in _SECRET_HDRS:
+        if _is_secret_header(k):
             out[k] = f"<redacted:{_id_label(headers, id_by_auth)}>" if k.lower() == "authorization" \
                 else "<redacted>"
         else:
@@ -589,16 +638,48 @@ def _pc(status, ok, detail, evidence):
     return {"status": st, "ok": ok, "detail": detail, "evidence": evidence}
 
 
-def _postcondition_ok(card, fetch, scope):
+def _capability_url(pl):
+    cap = pl.get("capability")
+    return cap.get("url") if isinstance(cap, dict) else None
+
+
+def _checks_by_name(verdict):
+    return {c.get("check"): c.get("result") for c in (verdict or {}).get("checks") or []}
+
+
+def _postcondition_ok(card, fetch, scope, verdict=None):
     """After a stateful replay, verify the final state ACTUALLY exhibits the expected
     post-exploit violation — not merely capture it. A card may declare
     plan['postcondition'] = {field, op (<,<=,>,>=,==,!=), value}; otherwise a per-family
-    default is used. Returns a 3-state dict {status: pass|fail|unknown, ok, detail,
-    evidence}. A read that does not succeed (non-2xx, status 0, unparseable body), an
-    absent field, an incompatible type, or a malformed declaration yields `unknown` —
-    never a silent pass. `unknown` and `fail` both block submission eligibility (§3)."""
+    default is used. `verdict` is the L4 result, whose proven facts are reused (§4.3) for
+    residual-access and conditional-lock rather than issuing fresh writes. Returns a
+    3-state dict {status: pass|fail|unknown, ok, detail, evidence}. A read that does not
+    succeed, an absent field, an incompatible type, a malformed declaration, or missing
+    L4 evidence yields `unknown` — never a silent pass. `unknown` and `fail` both block
+    submission eligibility (§3)."""
     url, who = _primary_probe(card)
     pl, cls = _plan(card), card.get("class")
+
+    # residual-access: proven ONLY when the control actually CHANGED an authorization
+    # fact AND the capability still succeeded afterwards. Reuse the L4 verdict's facts
+    # (control-applied / authz-fact-changed / capability-revoked) instead of re-writing.
+    # Absence of a proven authorization change is never residual access (§4.3).
+    if cls == "residual-access":
+        checks = _checks_by_name(verdict)
+        ev = {"family": "residual-access",
+              "capability": redact_url(_capability_url(pl) or url or ""),
+              "identity": who, "control_applied": checks.get("control-applied"),
+              "authz_fact_changed": checks.get("authz-fact-changed"),
+              "changed_facts": (verdict or {}).get("changed_facts")}
+        if checks.get("control-applied") != "pass" or checks.get("authz-fact-changed") != "pass":
+            return _pc(None, None, "no authorization change proven by L4 — residual access "
+                       "not established (control-applied/authz-fact-changed not both pass)", ev)
+        still = checks.get("capability-revoked") == "fail"   # 'fail' == NOT revoked == still works
+        ev["capability_still_accessible"] = still
+        return _pc(None, still,
+                   ("control changed authorization yet the capability still succeeded (residual)"
+                    if still else "capability was correctly revoked after the control change"), ev)
+
     if not url:
         return _pc(None, None, "no primary resource to verify", {})
     hdr = next((i.get("headers", {}) for i in pl.get("identities", [])
@@ -606,23 +687,11 @@ def _postcondition_ok(card, fetch, scope):
     status, _h, body = fetch("GET", url, hdr, None)
     ev = {"method": "GET", "url": redact_url(url), "identity": who, "http_status": status}
 
-    # residual-access interprets the capability-probe STATUS itself (200 = still
-    # reachable after the control change = violation persists; 401/403/404 = revoked =
-    # fail). Only a refused/transport error (status 0) is unevaluable. Handle it before
-    # the value-read guard below.
-    if cls == "residual-access":
-        if status == 0:
-            return _pc(None, None, "capability probe could not be sent/received", ev)
-        ok = status in GRANT
-        ev["comparison"] = ok
-        return _pc(status, ok,
-                   f"capability still reachable after control change: {redact_url(url)} -> {status}", ev)
-
     # for value-reading families the read itself must succeed to be evaluable
     if status not in _READ_OK:
         return _pc(None, None, f"verification read did not succeed (HTTP {status})", ev)
     parsed = _try_json(body)
-    if parsed is None and cls != "residual-access":
+    if parsed is None:
         return _pc(None, None, "verification response is not valid JSON", ev)
 
     decl = pl.get("postcondition")
@@ -655,14 +724,31 @@ def _postcondition_ok(card, fetch, scope):
                    "comparison": ok})
         return _pc(status, ok, f"final {field}={val!r} < floor {floor!r} -> {ok}", ev)
     if cls == "conditional-lock":
-        field = pl.get("status_field")
-        if not _field_present(parsed, field):
-            return _pc(None, None, f"status field {field!r} absent (terminal state lost?)", ev)
-        cur = _scalar(body, field)
-        ok = str(cur) == str(pl.get("terminal"))
-        ev.update({"field": field, "observed": _red(cur), "op": "==",
-                   "expected": _red(pl.get("terminal")), "comparison": ok})
-        return _pc(status, ok, f"final {field}={cur!r} == terminal {pl.get('terminal')!r} -> {ok}", ev)
+        # Prove BOTH: the terminal state is still present AND the unauthorized
+        # modification made during the bypass actually PERSISTED (§4.3). The value the
+        # bypass wrote comes from the L4 verdict; terminal-still-present alone is not proof.
+        sfield = pl.get("status_field")
+        if not _field_present(parsed, sfield):
+            return _pc(None, None, f"status field {sfield!r} absent (terminal state lost?)", ev)
+        cur = _scalar(body, sfield)
+        terminal_ok = str(cur) == str(pl.get("terminal"))
+        wfield = (verdict or {}).get("written_field") or pl.get("content_field")
+        wval = (verdict or {}).get("written_value")
+        ev.update({"status_field": sfield, "terminal_observed": _red(cur),
+                   "terminal_expected": _red(pl.get("terminal")), "terminal_ok": terminal_ok,
+                   "written_field": wfield})
+        if wval is None or not wfield:
+            return _pc(None, None, "no L4-recorded written value — cannot prove the "
+                       "unauthorized modification persisted (terminal state alone is insufficient)", ev)
+        if not _field_present(parsed, wfield):
+            return _pc(None, None, f"content field {wfield!r} absent — modification not verifiable", ev)
+        cur_w = _scalar(body, wfield)
+        mod_persisted = str(cur_w) == str(wval)
+        ok = terminal_ok and mod_persisted
+        ev.update({"written_value_expected": _red(wval), "written_value_observed": _red(cur_w),
+                   "modification_persisted": mod_persisted, "comparison": ok})
+        return _pc(status, ok, f"terminal {sfield}={cur!r}=={pl.get('terminal')!r}:{terminal_ok}; "
+                   f"{wfield} persisted as written:{mod_persisted}", ev)
     return _pc(None, None, "no postcondition defined for this family", ev)
 
 
@@ -710,15 +796,25 @@ def build_poc(finding, card, log, verdict):
             "resp_excerpt": redact_body(ex["resp_excerpt"]),
             "as": _id_label(ex["req_headers"], id_by_auth),
         })
+    # "sensitive data exposed" is claimed ONLY when the response actually carried
+    # something we had to redact (email/token/secret/hash) — observed, not inferred from
+    # the generic impact_demonstrated flag (a demonstrated action is not, by itself, a
+    # data exposure).
+    sensitive_observed = any("<redacted" in (s.get("resp_excerpt") or "") for s in steps)
+    if verdict.get("impact_demonstrated"):
+        impact = "Lecture/action inter-identité démontrée"
+        impact += (" ; donnée sensible observée dans la réponse (expurgée dans cette transcription)"
+                   if sensitive_observed else
+                   " ; aucune donnée sensible observée dans la réponse (effet démontré, exposition non établie)")
+    else:
+        impact = "Effet démontré par le rejeu ; aucune exposition de donnée sensible établie"
     return {
         "rc_id": finding["rc_id"],
         "endpoint": finding["endpoint_template"],
         "preconditions": card.get("preconditions", []),
         "identities_needed": idents,
         "steps": steps,
-        "impact": ("Lecture/action inter-identité démontrée"
-                   + (" ; champ sensible exposé" if verdict.get("impact_demonstrated") else
-                      " ; pas de champ sensible observé")),
+        "impact": impact,
         "reproduction": f"cbh consolidate --replay (carte représentative {finding['representative']})",
         "requires_reset": finding.get("requires_reset", False),
         "verdict_checks": verdict.get("checks", []),
@@ -828,7 +924,7 @@ def replay_and_capture(finding, cards_by_id, fetch, scope=None, allow_intrusive=
     if stateful and reset is not None:
         poc["final_state"] = _final_snapshot(card, fetch, scope)
         if reproduced:
-            pc = _postcondition_ok(card, rec, scope)
+            pc = _postcondition_ok(card, rec, scope, verdict)
             poc["postcondition"] = pc           # {status, ok, detail, evidence}
             if pc["status"] == "fail":           # final state does NOT show it persisting
                 poc["reason"] = (poc["reason"] + "; " if poc["reason"] else "") + "postcondition-failed"

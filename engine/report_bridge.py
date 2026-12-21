@@ -245,11 +245,14 @@ def propose_cvss_base(finding, poc):
     steps = (poc or {}).get("steps") or []
     as_labels = {s.get("as") for s in steps}
     idents = (poc or {}).get("identities_needed") or []
-    # PR : N si une étape agit sans authentification, sinon L (identité authentifiée requise)
+    # PR : N uniquement si une étape vulnérable agit SANS authentification (observé).
+    # Si une identité authentifiée est requise, le niveau de privilège n'est PAS établi par
+    # la seule présence d'une authentification -> PR laissé à scorer (?), jamais présumé L.
     if "unauth" in as_labels or not idents:
         pr, pr_j = "N", "aucune authentification nécessaire pour l'étape vulnérable (observé)"
     else:
-        pr, pr_j = "L", "une identité authentifiée faiblement privilégiée suffit (observé)"
+        pr, pr_j = "?", ("authentification requise, mais le niveau de privilège n'est pas établi "
+                         "par l'observation — à scorer (N si tout compte suffit, L/H selon le rôle réel)")
     vector = f"AV:N/AC:L/PR:{pr}/UI:N/S:U/C:?/I:?/A:?"
     justifs = [
         "PROPOSITION à valider — seules les métriques observées sont posées ; "
@@ -328,7 +331,7 @@ if __name__ == "__main__":  # self-test hors-ligne, sans réseau
     assert md["title"].startswith("Broken object-level authorization in GET /api/Users/{id}")
     assert "could" not in md["impact"].lower() and "may " not in md["impact"].lower()
     assert "<redacted-email>" in md["poc"] and "@" not in md["poc"].split("redacted-email")[0][-40:]
-    assert md["cvss"].startswith("AV:N/AC:L/PR:L/UI:N/S:U/C:?")
+    assert md["cvss"].startswith("AV:N/AC:L/PR:?/UI:N/S:U/C:?")
     # non vérifié -> pas de transcript, PoC marquée
     f2 = dict(f); f2["reproduced"] = False; f2["replay_kind"] = "not-replayable"; f2.pop("poc")
     md2 = build_md(f2)

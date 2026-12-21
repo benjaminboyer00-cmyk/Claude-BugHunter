@@ -75,3 +75,35 @@ def test_canary_url_and_headers_gone():
     for canary in (_CANARIES[1], _CANARIES[3], _APIKEY):
         assert canary not in blob, canary
     assert "req-123" in blob
+
+
+# ---------------------------------- audit round 2 P2: URL path tokens, encoded names, headers
+def test_url_encoded_param_name_redacted():
+    out = c.redact_url("https://a.test/cb?access%5Ftoken=SECRETVAL&page=2")
+    assert "SECRETVAL" not in out and "page=2" in out
+
+
+def test_url_path_reset_token_redacted():
+    out = c.redact_url("https://a.test/reset/AB12cd34EF56gh78 zz".split()[0])
+    assert "AB12cd34EF56gh78" not in out and "reset" in out
+
+
+def test_url_path_opaque_segment_redacted():
+    out = c.redact_url("https://a.test/u/0123456789abcdef0123456789abcdef/profile")
+    assert "0123456789abcdef0123456789abcdef" not in out and "/profile" in out
+
+
+def test_url_userinfo_stripped():
+    out = c.redact_url("https://user:pass@a.test/x")
+    assert "user:pass@" not in out and "pass" not in out
+
+
+def test_header_classification_variants_redacted():
+    out = c.redact_headers({"X-Gitlab-Token": "S1", "X-Custom-Auth": "S2",
+                            "Proxy-Authorization": "S3", "X-Request-ID": "keep",
+                            "Traceparent": "keep2", "Accept": "application/json"}, {})
+    import json as _j
+    blob = _j.dumps(out)
+    assert "S1" not in blob and "S2" not in blob and "S3" not in blob
+    assert out["X-Request-ID"] == "keep" and out["Traceparent"] == "keep2"
+    assert out["Accept"] == "application/json"
