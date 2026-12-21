@@ -174,3 +174,43 @@ class TestFamilyReporting(unittest.TestCase):
     def test_cvss_is_marked_proposal(self):
         _, j = rb.propose_cvss_base(_finding(), _finding()["poc"])
         self.assertTrue(any("PROPOSITION" in x for x in j))
+
+
+# ---------------------------------------- audit P1 §3.4: eligibility gates verified
+def test_is_verified_requires_submission_eligible():
+    base = {"reproduced": True, "replay_kind": "stateful-reset-verified"}
+    assert rb.is_verified(dict(base, submission_eligible=True)) is True
+    assert rb.is_verified(dict(base, submission_eligible=False)) is False
+
+
+def test_is_verified_fallback_checks_postcondition_for_stateful():
+    # legacy finding without submission_eligible: a stateful kind needs a passing postcondition
+    ok = {"reproduced": True, "replay_kind": "stateful-reset-verified",
+          "postcondition": {"status": "pass"}}
+    bad = {"reproduced": True, "replay_kind": "stateful-reset-verified",
+           "postcondition": {"status": "unknown"}}
+    assert rb.is_verified(ok) is True
+    assert rb.is_verified(bad) is False
+
+
+def test_is_verified_stateless_still_simple():
+    assert rb.is_verified(
+        {"reproduced": True, "replay_kind": "stateless", "submission_eligible": True}) is True
+    assert rb.is_verified(
+        {"reproduced": True, "replay_kind": "not-replayable"}) is False
+
+
+def test_unverified_content_reflects_status_not_just_banner():
+    f = {"rc_id": "rc-x", "class_family": "accumulation", "endpoint_template": "POST /debit",
+         "reproduced": True, "replay_kind": "stateful-reset-verified",
+         "submission_eligible": False,
+         "reason": "postcondition-failed",
+         "poc": {"steps": [{"method": "POST", "url": "http://127.0.0.1/debit", "status": 200,
+                            "as": "A", "req_headers": {}, "req_body": None, "resp_excerpt": "{}"}],
+                 "postcondition": {"status": "fail", "detail": "final balance=100 < floor 0 -> False"},
+                 "reason": "postcondition-failed", "identities_needed": []}}
+    md = rb.build_md(f)
+    assert md["verified"] is False
+    assert "NON VÉRIFIÉ" in md["impact"]
+    assert "ne persiste" in md["impact"] or "ne montre PAS" in md["impact"]
+    assert "NON VÉRIFIÉ" in md["exploitation"]

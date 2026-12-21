@@ -380,3 +380,32 @@ def test_postcondition_flags_when_violation_does_not_persist():
     if poc is not None:   # emitted only if review confirmed the transient effect
         assert poc["postcondition"]["ok"] is False
         assert "postcondition-failed" in findings[0]["reason"]
+
+
+# --------------------------------------------------- audit P0 §2: reset hardening
+def test_p0s2_reset_ipv6_loopback_allowed():
+    assert consolidate._reset_url_allowed("http://[::1]:9/reset", False) is True
+
+
+def test_p0s2_reset_non_http_scheme_refused():
+    assert consolidate._reset_url_allowed("file:///tmp/reset", True) is False
+    assert consolidate._reset_url_allowed("gopher://127.0.0.1/reset", True) is False
+
+
+def test_p0s2_reset_userinfo_refused():
+    # credentials in the authority are refused even for a loopback host
+    assert consolidate._reset_url_allowed("http://user:pass@127.0.0.1/reset", True) is False
+
+
+def test_p0s2_reset_link_local_and_multicast_refused():
+    assert consolidate._reset_url_allowed("http://169.254.169.254/reset", True) is False
+    assert consolidate._reset_url_allowed("http://224.0.0.1/reset", True) is False
+
+
+def test_p0s2_reset_invalid_port_refused():
+    assert consolidate._reset_url_allowed("http://127.0.0.1:99999/reset", True) is False
+
+
+def test_p0s2_structural_reason_surface():
+    ok, why = consolidate._reset_url_structurally_ok("http://u:p@127.0.0.1/reset")
+    assert ok is False and "userinfo" in why

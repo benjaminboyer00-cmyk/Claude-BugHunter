@@ -24,6 +24,15 @@ import re
 import urllib.request
 from urllib.parse import urlparse
 
+
+def _load_netguard():
+    """Sibling engine/netguard.py (central network policy). None in a partial clone."""
+    try:
+        import netguard  # noqa: PLC0415
+        return netguard
+    except ImportError:
+        return None
+
 try:
     import review
 except ImportError:  # packaged
@@ -326,21 +335,55 @@ class _NoRedirectReset(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _reset_url_structurally_ok(url):
+    """Scheme (http/https), no userinfo, parseable host and port. Reuses netguard when
+    present so there is one structural validator; falls back to an inline check in a
+    partial clone. Returns (ok, reason)."""
+    if not url:
+        return False, "empty"
+    try:
+        ng = _load_netguard()
+    except Exception:
+        ng = None
+    if ng is not None:
+        ok, why = ng.validate_url(url)
+        if not ok:
+            return False, why
+    else:
+        p = urlparse(url)
+        if (p.scheme or "").lower() not in ("http", "https"):
+            return False, "scheme-not-http"
+        if p.username is not None or p.password is not None or "@" in (p.netloc or ""):
+            return False, "userinfo-in-authority"
+        if not p.hostname:
+            return False, "no-host"
+    try:
+        urlparse(url).port  # invalid port raises ValueError
+    except ValueError:
+        return False, "invalid-port"
+    return True, "ok"
+
+
 def _reset_url_allowed(url, allow_private):
     """A reset URL must be loopback by default; an RFC-1918 private lab address is
-    allowed only with an explicit opt-in. A public address is always refused — a private
-    IP is not proof of a lab (it may be a corporate/prod network)."""
-    if not url:
+    allowed only with an explicit opt-in. A public/link-local/multicast address, a
+    non-http scheme, embedded credentials or an invalid port are always refused — a
+    private IP is not proof of a lab (it may be a corporate/prod network). This
+    authorisation is DISTINCT from target-access authorisation (netguard)."""
+    ok, _why = _reset_url_structurally_ok(url)
+    if not ok:
         return False
-    host = (urlparse(url).hostname or "") if "://" in url else ""
+    host = urlparse(url).hostname or ""
     if host == "localhost":
         return True
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        return False
+        return False   # a public DNS name is never an auto-reset endpoint
     if ip.is_loopback:
         return True
+    if ip.is_link_local or ip.is_multicast or ip.is_reserved:
+        return False
     return bool(allow_private and ip.is_private)
 
 
@@ -413,6 +456,32 @@ def _scalar(body, field):
     return _direct_scalars(_primary(_parse_json(body) or {})).get(field)
 
 
+def _try_json(body):
+    """Parse a JSON body; None when it is not valid/usable JSON."""
+    from review import _parse_json  # noqa: PLC0415
+    try:
+        return _parse_json(body)
+    except Exception:
+        return None
+
+
+def _field_present(parsed, field):
+    """True when `field` actually exists on the primary object (distinct from present
+    with a null value, which must not be confused with absent)."""
+    from review import _direct_scalars, _primary  # noqa: PLC0415
+    if not field:
+        return False
+    try:
+        return field in _direct_scalars(_primary(parsed or {}))
+    except Exception:
+        return False
+
+
+def _red(x):
+    """Redact a scalar before it goes into postcondition evidence."""
+    return redact_body(str(x)) if isinstance(x, str) else x
+
+
 def _initial_state_ok(card, fetch, scope):
     """Read-only check that the starting state matches the finding's preconditions."""
     url, who = _primary_probe(card)
@@ -448,44 +517,115 @@ def _final_snapshot(card, fetch, scope):
     return {"url": url, "status": status, "excerpt": redact_body((body or "")[:400])}
 
 
+_READ_OK = frozenset(range(200, 300))          # a postcondition read must succeed
+_NUMERIC_OPS = frozenset({"<", "<=", ">", ">="})
+_ALL_OPS = frozenset({"<", "<=", ">", ">=", "==", "!="})
+
+
+def _is_number(x):
+    """A real number — bool excluded (bool is an int subtype in Python)."""
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
 def _cmp(val, op, ref):
+    """Strict comparison. Returns True/False, or None when the comparison cannot be
+    executed (unknown operator, incompatible types). Never silently falls back to ==."""
     import operator  # noqa: PLC0415
+    if op not in _ALL_OPS:
+        return None
+    if op in _NUMERIC_OPS and not (_is_number(val) and _is_number(ref)):
+        return None
+    if op in ("==", "!=") and _is_number(ref) and not _is_number(val):
+        return None
     ops = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge,
            "==": operator.eq, "!=": operator.ne}
     try:
-        return bool(ops.get(op, operator.eq)(val, ref))
+        return bool(ops[op](val, ref))
     except TypeError:
-        return False
+        return None
+
+
+def _pc(status, ok, detail, evidence):
+    """Build a 3-state postcondition result. status: pass | fail | unknown."""
+    st = "unknown" if ok is None else ("pass" if ok else "fail")
+    return {"status": st, "ok": ok, "detail": detail, "evidence": evidence}
 
 
 def _postcondition_ok(card, fetch, scope):
     """After a stateful replay, verify the final state ACTUALLY exhibits the expected
     post-exploit violation — not merely capture it. A card may declare
     plan['postcondition'] = {field, op (<,<=,>,>=,==,!=), value}; otherwise a per-family
-    default is used. Returns (ok, detail), or (None, reason) when none can be evaluated."""
+    default is used. Returns a 3-state dict {status: pass|fail|unknown, ok, detail,
+    evidence}. A read that does not succeed (non-2xx, status 0, unparseable body), an
+    absent field, an incompatible type, or a malformed declaration yields `unknown` —
+    never a silent pass. `unknown` and `fail` both block submission eligibility (§3)."""
     url, who = _primary_probe(card)
+    pl, cls = _plan(card), card.get("class")
     if not url:
-        return None, "no primary resource to verify"
-    hdr = next((i.get("headers", {}) for i in _plan(card).get("identities", [])
+        return _pc(None, None, "no primary resource to verify", {})
+    hdr = next((i.get("headers", {}) for i in pl.get("identities", [])
                 if i.get("name") == who), {})
     status, _h, body = fetch("GET", url, hdr, None)
-    pl, cls = _plan(card), card.get("class")
-    decl = pl.get("postcondition")
-    if isinstance(decl, dict) and decl.get("field"):
-        val = _scalar(body, decl["field"])
-        ok = _cmp(val, decl.get("op", "=="), decl.get("value"))
-        return ok, f"{decl['field']}={val!r} {decl.get('op', '==')} {decl.get('value')!r} -> {ok}"
-    if cls == "accumulation":
-        val, floor = _scalar(body, pl.get("field")), pl.get("floor", 0)
-        ok = isinstance(val, (int, float)) and not isinstance(val, bool) and val < floor
-        return ok, f"final {pl.get('field')}={val!r} < floor {floor!r} -> {ok}"
-    if cls == "conditional-lock":
-        cur = _scalar(body, pl.get("status_field"))
-        ok = str(cur) == str(pl.get("terminal"))
-        return ok, f"final {pl.get('status_field')}={cur!r} == terminal {pl.get('terminal')!r} -> {ok}"
+    ev = {"method": "GET", "url": redact_url(url), "identity": who, "http_status": status}
+
+    # residual-access interprets the capability-probe STATUS itself (200 = still
+    # reachable after the control change = violation persists; 401/403/404 = revoked =
+    # fail). Only a refused/transport error (status 0) is unevaluable. Handle it before
+    # the value-read guard below.
     if cls == "residual-access":
-        return (status in GRANT), f"capability still reachable: {url} -> {status}"
-    return None, "no postcondition defined for this family"
+        if status == 0:
+            return _pc(None, None, "capability probe could not be sent/received", ev)
+        ok = status in GRANT
+        ev["comparison"] = ok
+        return _pc(status, ok,
+                   f"capability still reachable after control change: {redact_url(url)} -> {status}", ev)
+
+    # for value-reading families the read itself must succeed to be evaluable
+    if status not in _READ_OK:
+        return _pc(None, None, f"verification read did not succeed (HTTP {status})", ev)
+    parsed = _try_json(body)
+    if parsed is None and cls != "residual-access":
+        return _pc(None, None, "verification response is not valid JSON", ev)
+
+    decl = pl.get("postcondition")
+    if decl is not None:
+        if not (isinstance(decl, dict) and isinstance(decl.get("field"), str)
+                and decl.get("op") in _ALL_OPS and "value" in decl):
+            return _pc(None, None, "declared postcondition is malformed "
+                       "(need {field:str, op in <,<=,>,>=,==,!=, value})", ev)
+        field, op, ref = decl["field"], decl["op"], decl["value"]
+        if not _field_present(parsed, field):
+            ev["field"] = field
+            return _pc(None, None, f"field {field!r} absent from verification response", ev)
+        val = _scalar(body, field)
+        ok = _cmp(val, op, ref)
+        ev.update({"field": field, "observed": _red(val), "op": op, "expected": _red(ref),
+                   "comparison": ok})
+        if ok is None:
+            return _pc(None, None, f"{field}={val!r} {op} {ref!r} not comparable", ev)
+        return _pc(status, ok, f"{field}={val!r} {op} {ref!r} -> {ok}", ev)
+
+    if cls == "accumulation":
+        field, floor = pl.get("field"), pl.get("floor", 0)
+        if not _field_present(parsed, field):
+            return _pc(None, None, f"business field {field!r} absent", ev)
+        val = _scalar(body, field)
+        if not (_is_number(val) and _is_number(floor)):
+            return _pc(None, None, f"accumulation field {field!r}={val!r} not numeric", ev)
+        ok = val < floor
+        ev.update({"field": field, "observed": _red(val), "op": "<", "expected": _red(floor),
+                   "comparison": ok})
+        return _pc(status, ok, f"final {field}={val!r} < floor {floor!r} -> {ok}", ev)
+    if cls == "conditional-lock":
+        field = pl.get("status_field")
+        if not _field_present(parsed, field):
+            return _pc(None, None, f"status field {field!r} absent (terminal state lost?)", ev)
+        cur = _scalar(body, field)
+        ok = str(cur) == str(pl.get("terminal"))
+        ev.update({"field": field, "observed": _red(cur), "op": "==",
+                   "expected": _red(pl.get("terminal")), "comparison": ok})
+        return _pc(status, ok, f"final {field}={cur!r} == terminal {pl.get('terminal')!r} -> {ok}", ev)
+    return _pc(None, None, "no postcondition defined for this family", ev)
 
 
 class _Recorder:
@@ -589,8 +729,9 @@ def render_poc_markdown(finding, poc):
         L.append(f"- `{s['method']} {s['url']}` → **{s['status']}** : `{(s['resp_excerpt'] or '')[:160]}`")
     L.append("")
     pc = poc.get("postcondition")
-    if isinstance(pc, dict) and pc.get("ok") is not None:
-        mark = "✓ vérifiée" if pc.get("ok") else "✗ NON vérifiée"
+    if isinstance(pc, dict) and pc.get("status"):
+        mark = {"pass": "✓ vérifiée", "fail": "✗ NON vérifiée (la violation ne persiste pas)",
+                "unknown": "⚠ non évaluable"}.get(pc["status"], pc["status"])
         L.append(f"### Postcondition finale ({mark})")
         L.append(pc.get("detail", ""))
         L.append("")
@@ -633,6 +774,7 @@ def replay_and_capture(finding, cards_by_id, fetch, scope=None, allow_intrusive=
     verdict = review.review_card(card, rec, scope=scope, allow_intrusive=allow_intrusive)
     reproduced = verdict.get("verdict") == "confirmed"
     poc = build_poc(finding, card, rec.log, verdict)
+    poc["l4_verdict"] = verdict.get("verdict")   # the original L4 decision, never rewritten
     poc["reproduced"] = reproduced
 
     if not stateful:
@@ -648,11 +790,32 @@ def replay_and_capture(finding, cards_by_id, fetch, scope=None, allow_intrusive=
     if stateful and reset is not None:
         poc["final_state"] = _final_snapshot(card, fetch, scope)
         if reproduced:
-            pc_ok, pc_detail = _postcondition_ok(card, rec, scope)
-            poc["postcondition"] = {"ok": pc_ok, "detail": pc_detail}
-            if pc_ok is False:   # final state does NOT show the violation persisting
+            pc = _postcondition_ok(card, rec, scope)
+            poc["postcondition"] = pc           # {status, ok, detail, evidence}
+            if pc["status"] == "fail":           # final state does NOT show it persisting
                 poc["reason"] = (poc["reason"] + "; " if poc["reason"] else "") + "postcondition-failed"
+            elif pc["status"] == "unknown":      # could not be evaluated -> not submissible
+                poc["reason"] = (poc["reason"] + "; " if poc["reason"] else "") + "postcondition-unknown"
+    poc["submission_eligible"] = _submission_eligible(poc)
     return poc, reproduced
+
+
+def _submission_eligible(poc):
+    """End-to-end validation gate, SEPARATE from the L4 verdict and from `reproduced`
+    (§3). A finding is submissible only when it was reproduced AND:
+      * stateless: replay_kind == stateless; or
+      * stateful: reset succeeded + initial state verified (replay_kind ==
+        stateful-reset-verified) AND the postcondition was evaluated and PASSED.
+    A stateful finding with no reset, a failed postcondition, or an unknown
+    postcondition is NEVER automatically submissible (fail-closed)."""
+    if not poc or not poc.get("reproduced"):
+        return False
+    kind = poc.get("replay_kind")
+    if kind == "stateless":
+        return True
+    if kind == "stateful-reset-verified":
+        return (poc.get("postcondition") or {}).get("status") == "pass"
+    return False
 
 
 def _skeleton_poc(finding, card, kind, reason):
@@ -675,15 +838,21 @@ def consolidate(verdicts, hypotheses, fetch, scope=None, allow_intrusive=False,
     for f in findings:
         if not require_replay:
             f["replay_kind"] = "dry-run"
+            f["submission_eligible"] = False   # dry-run is a planning mode, never verified
             emitted.append(f)
             continue
         poc, reproduced = replay_and_capture(f, cards_by_id, fetch, scope, allow_intrusive, reset)
         f["reproduced"] = reproduced
+        f["l4_verdict"] = (poc or {}).get("l4_verdict")
         f["replay_kind"] = (poc or {}).get("replay_kind")
         f["reason"] = (poc or {}).get("reason", "")
+        f["postcondition_status"] = ((poc or {}).get("postcondition") or {}).get("status")
+        f["submission_eligible"] = bool((poc or {}).get("submission_eligible"))
         if reproduced:
             f["poc"] = poc
             f["poc_markdown"] = render_poc_markdown(f, poc)
+        # EMIT only findings validated end-to-end (§3) — never on `reproduced` alone.
+        if f["submission_eligible"]:
             emitted.append(f)
 
     # --- separate stateless / stateful replay rates (objective: mesure séparée) ---
@@ -699,13 +868,30 @@ def consolidate(verdicts, hypotheses, fetch, scope=None, allow_intrusive=False,
         k = f.get("replay_kind") or "n/a"
         par_type[k] = par_type.get(k, 0) + 1
 
+    # --- §3.3: verdict / reproduction / postcondition / eligibility are distinct ---
+    reproduits = sum(1 for f in findings if f.get("reproduced"))
+    non_reproduits = len(findings) - reproduits if require_replay else 0
+    pc_failed = sum(1 for f in findings if f.get("postcondition_status") == "fail")
+    pc_unknown = sum(1 for f in findings if f.get("postcondition_status") == "unknown")
+    pc_pass = sum(1 for f in findings if f.get("postcondition_status") == "pass")
+    pc_evaluated = pc_pass + pc_failed    # stateful findings whose postcondition ran
+    non_soumissibles = len(findings) - len(emitted) if require_replay else 0
+
     metrics = {
         "cartes_initiales": n_confirmed,
         "causes_racines_consolidees": len(findings),
-        "findings_emis": len(emitted),
-        "findings_non_reproduits": len(findings) - len(emitted) if require_replay else 0,
-        "pct_poc_rejouables": (round(100.0 * len(emitted) / len(findings), 1)
+        "findings_emis": len(emitted),               # submission-eligible only
+        "findings_reproduits": reproduits,           # L4 reproduced (not necessarily submissible)
+        "findings_non_reproduits": non_reproduits,   # genuinely NOT reproduced (not a PC failure)
+        "findings_postcondition_failed": pc_failed,
+        "findings_postcondition_unknown": pc_unknown,
+        "findings_non_soumissibles": non_soumissibles,
+        "pct_poc_rejouables": (round(100.0 * reproduits / len(findings), 1)
                                if require_replay and findings else ("n/a" if not require_replay else 100.0)),
+        "pct_soumissibles": (round(100.0 * len(emitted) / len(findings), 1)
+                             if require_replay and findings else "n/a"),
+        "pct_validation_postconditions_stateful": (round(100.0 * pc_pass / pc_evaluated, 1)
+                                                   if pc_evaluated else "n/a"),
         # --- itération 1.1: rates split by statefulness ---
         "stateless_total": sl_tot, "stateless_reproduits": sl_ok,
         "pct_rejouable_stateless": (round(100.0 * sl_ok / sl_tot, 1) if sl_tot else "n/a"),

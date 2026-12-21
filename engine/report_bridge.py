@@ -58,8 +58,34 @@ _IMPACT_BY_FAMILY = {
 }
 
 
+_STATEFUL_VERIFIED = "stateful-reset-verified"
+
+
 def is_verified(finding):
-    return (finding.get("replay_kind") in VERIFIED_KINDS) and bool(finding.get("reproduced"))
+    """A finding is reportable as VERIFIED only when it was reproduced, its replay_kind
+    is allowed, AND it is submission-eligible end-to-end (§3.4). For a stateful finding
+    the postcondition must have been evaluated and PASSED. Fail-closed: a finding that
+    predates eligibility tracking (no submission_eligible / no postcondition on a
+    stateful kind) is NOT treated as verified — the bridge still emits a stub, but it
+    carries the NON VÉRIFIÉ banner and is never presented as submissible."""
+    if finding.get("replay_kind") not in VERIFIED_KINDS or not finding.get("reproduced"):
+        return False
+    # Explicit eligibility wins when present.
+    elig = finding.get("submission_eligible")
+    if elig is not None:
+        return bool(elig)
+    # Fallback for findings produced before submission_eligible existed:
+    if finding.get("replay_kind") == _STATEFUL_VERIFIED:
+        pc = _finding_postcondition(finding)
+        return pc.get("status") == "pass"
+    return True
+
+
+def _finding_postcondition(finding):
+    pc = finding.get("postcondition")
+    if isinstance(pc, dict):
+        return pc
+    return (finding.get("poc") or {}).get("postcondition") or {}
 
 
 # --------------------------------------------------------------------- title ---
@@ -168,6 +194,32 @@ def _exploitation(finding, poc):
     return "\n".join(lines)
 
 
+def _unverified_note(finding, poc):
+    """A plain statement of why this draft is NOT verified — so the body never claims a
+    confirmed exploit. Reflects the real reason (postcondition failed/unknown, no reset,
+    not reproduced)."""
+    reason = (finding.get("reason") or (poc or {}).get("reason") or "").lower()
+    pc = (poc or {}).get("postcondition") or finding.get("postcondition") or {}
+    if "postcondition-failed" in reason or pc.get("status") == "fail":
+        why = ("l'état final ne montre PAS la violation persister "
+               f"({pc.get('detail', 'postcondition non satisfaite')}). "
+               "L'exploitation n'est donc pas démontrée de bout en bout.")
+    elif "postcondition-unknown" in reason or pc.get("status") == "unknown":
+        why = ("la postcondition n'a pas pu être évaluée "
+               f"({pc.get('detail', 'vérification finale indisponible')}). "
+               "La persistance de la violation n'est pas prouvée.")
+    elif finding.get("replay_kind") == "stateful-no-reset":
+        why = ("finding stateful rejoué SANS reset vérifié : l'état initial propre et la "
+               "persistance de l'effet ne sont pas garantis.")
+    elif not finding.get("reproduced"):
+        why = "le rejeu n'a pas reproduit le verdict L4."
+    else:
+        why = f"non éligible à la soumission (raison : {reason or 'non précisée'})."
+    return ("> **STATUT : NON VÉRIFIÉ — brouillon, ne pas soumettre en l'état.** "
+            + why + " Verdict L4 d'origine conservé pour investigation ; "
+            "le contenu ci-dessous décrit une HYPOTHÈSE à confirmer, pas une preuve.")
+
+
 def _impact(finding, poc):
     """Uniquement ce qui a été démontré, formulé par famille. Aucune extrapolation, aucun 'could/may'."""
     fam = finding.get("class_family")
@@ -223,6 +275,13 @@ def build_md(finding, program=None):
     if not asset and poc and poc.get("steps"):
         asset = poc["steps"][0].get("url")
     exploitation = _exploitation(finding, poc)
+    impact = _impact(finding, poc)
+    # §3.5: the CONTENT of a non-verified draft must reflect the real status, not merely
+    # carry a banner over text that asserts the exploit is confirmed.
+    if not verified:
+        note = _unverified_note(finding, poc)
+        exploitation = note + "\n\n" + exploitation
+        impact = note + "\n\n" + impact
     poc_block = _poc_block(poc)
     md = {
         "title": title(finding),
@@ -234,7 +293,7 @@ def build_md(finding, program=None):
         "exploitation": exploitation,
         # pour la structure H1 (summary/steps/impact), on combine exploitation + PoC
         "steps": exploitation + "\n\n" + poc_block,
-        "impact": _impact(finding, poc),
+        "impact": impact,
         "remediation": None,              # optionnel : jamais auto-rempli
         "cvss": cvss_vec,
         "cvss_justif": cvss_j,
