@@ -38,6 +38,7 @@ import argparse
 import datetime
 import json
 import os
+import time
 import re
 import shlex
 import shutil
@@ -1221,28 +1222,34 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _make_authz_fetch(allow_intrusive=False, timeout=8, max_body=200000):
+def _make_authz_fetch(allow_intrusive=False, timeout=8, max_body=200000, guard=None):
     """Build a deterministic fetch(method, url, headers) for authz, using urllib.
     Non-destructive by default: a mutating method is refused (status 0) unless
-    allow_intrusive. Does not follow redirects. Reads at most max_body bytes."""
+    allow_intrusive. Does not follow redirects. Reads at most max_body bytes.
+    Per-host throttled + circuit-broken + journalled via a shared _HttpGuard."""
     opener = urllib.request.build_opener(_NoRedirect())
+    guard = guard or _HttpGuard(rate=_http_rate_default())
 
     def fetch(method, url, headers):
         m = (method or "GET").upper()
         if m not in _AUTHZ_SAFE and not allow_intrusive:
             return 0, {}, ""   # refused: mutating method, non-destructive default
+        if not guard.before(url):
+            return 0, {}, ""   # host circuit open (repeated 0/429/5xx)
         req = urllib.request.Request(url, method=m, headers=dict(headers or {}))
         try:
             with opener.open(req, timeout=timeout) as r:
-                return r.status, dict(r.headers), r.read(max_body).decode("utf-8", "replace")
+                result = (r.status, dict(r.headers), r.read(max_body).decode("utf-8", "replace"))
         except urllib.error.HTTPError as e:
             try:
                 body = e.read(max_body).decode("utf-8", "replace")
             except Exception:
                 body = ""
-            return e.code, dict(getattr(e, "headers", {}) or {}), body
+            result = (e.code, dict(getattr(e, "headers", {}) or {}), body)
         except Exception:
-            return 0, {}, ""
+            result = (0, {}, "")
+        guard.after(m, url, result[0])
+        return result
     return fetch
 
 
@@ -1260,6 +1267,88 @@ def _is_lab_host_url(url):
         return ip.is_loopback or ip.is_private
     except ValueError:
         return False
+
+
+def _http_rate_default():
+    """Per-host requests/sec cap for the active transports (authz/workflow/review/
+    consolidate). Conservative by design — set CBH_HTTP_RATE BELOW the tested
+    program's published limit. Reuses engine/safety.py's env parser when present."""
+    engine_dir = REPO_ROOT / "engine"
+    if (engine_dir / "safety.py").is_file():
+        if str(engine_dir) not in sys.path:
+            sys.path.insert(0, str(engine_dir))
+        try:
+            from safety import _env_int  # noqa: PLC0415
+            return _env_int("CBH_HTTP_RATE", 5, 1, 100)
+        except Exception:
+            pass
+    try:
+        return max(1, min(100, int(os.environ.get("CBH_HTTP_RATE", "5"))))
+    except (ValueError, TypeError):
+        return 5
+
+
+def _new_circuit_breaker(threshold=5):
+    """A per-host CircuitBreaker from engine/safety.py (single source of truth), or None."""
+    engine_dir = REPO_ROOT / "engine"
+    if (engine_dir / "safety.py").is_file():
+        if str(engine_dir) not in sys.path:
+            sys.path.insert(0, str(engine_dir))
+        try:
+            from safety import CircuitBreaker  # noqa: PLC0415
+            return CircuitBreaker(threshold=threshold)
+        except Exception:
+            return None
+    return None
+
+
+class _HttpGuard:
+    """Centralized per-host throttle + circuit breaker + request journal, shared by the
+    authz / workflow / review / consolidate transports. Lab hosts (loopback/RFC-1918) are
+    NOT throttled so local benchmarks stay fast; every real host is capped at
+    CBH_HTTP_RATE requests/second (default conservative). Set CBH_HTTP_LOG to a path to
+    journal every request as JSONL. The breaker trips a host after repeated 0/429/5xx."""
+
+    def __init__(self, rate=None, log_path=None, breaker_threshold=5):
+        self.min_interval = (1.0 / float(rate)) if rate else 0.0
+        self.log_path = log_path if log_path is not None else os.environ.get("CBH_HTTP_LOG")
+        self.threshold = breaker_threshold
+        self._last = {}          # host -> last send monotonic ts
+        self._breakers = {}      # host -> CircuitBreaker
+
+    @staticmethod
+    def _host(url):
+        return urllib.parse.urlparse(url).hostname or ""
+
+    def before(self, url):
+        """Return False to refuse the send (host circuit open); else throttle and allow."""
+        host = self._host(url)
+        cb = self._breakers.get(host)
+        if cb is not None and getattr(cb, "tripped", False):
+            return False
+        if self.min_interval and not _is_lab_host_url(url):
+            wait = self.min_interval - (time.monotonic() - self._last.get(host, 0.0))
+            if wait > 0:
+                time.sleep(wait)
+            self._last[host] = time.monotonic()
+        return True
+
+    def after(self, method, url, status):
+        host = self._host(url)
+        cb = self._breakers.get(host)
+        if cb is None:
+            cb = _new_circuit_breaker(self.threshold)
+            if cb is not None:
+                self._breakers[host] = cb
+        if cb is not None:
+            cb.record(status)
+        if self.log_path:
+            try:
+                with open(self.log_path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"ts": round(time.time(), 3), "method": method,
+                                        "url": url, "status": status}) + "\n")
+            except OSError:
+                pass
 
 
 def cmd_authz(args: argparse.Namespace) -> int:
@@ -1347,10 +1436,12 @@ def _load_workflow_engine():
     return workflow_engine, scope_engine
 
 
-def _make_workflow_fetch(scope=None, allow_intrusive=False, timeout=8, max_body=200000):
+def _make_workflow_fetch(scope=None, allow_intrusive=False, timeout=8, max_body=200000, guard=None):
     """fetch(method, url, headers, body) for the workflow engine: JSON body, scope-gated,
-    non-destructive by default (mutating methods refused unless allow_intrusive), no redirects."""
+    non-destructive by default (mutating methods refused unless allow_intrusive), no redirects,
+    per-host throttled + circuit-broken + journalled via a shared _HttpGuard."""
     opener = urllib.request.build_opener(_NoRedirect())
+    guard = guard or _HttpGuard(rate=_http_rate_default())
 
     def fetch(method, url, headers, body):
         m = (method or "GET").upper()
@@ -1360,6 +1451,8 @@ def _make_workflow_fetch(scope=None, allow_intrusive=False, timeout=8, max_body=
             return 0, {}, ""   # refused: mutating method, non-destructive default
         if scope is None and m not in _AUTHZ_SAFE and not _is_lab_host_url(url):
             return 0, {}, ""   # no scope.md -> intrusive write allowed only to a local lab host
+        if not guard.before(url):
+            return 0, {}, ""   # host circuit open (repeated 0/429/5xx)
         hdrs = dict(headers or {})
         data = None
         if body is not None:
@@ -1368,15 +1461,17 @@ def _make_workflow_fetch(scope=None, allow_intrusive=False, timeout=8, max_body=
         req = urllib.request.Request(url, data=data, method=m, headers=hdrs)
         try:
             with opener.open(req, timeout=timeout) as r:
-                return r.status, dict(r.headers), r.read(max_body).decode("utf-8", "replace")
+                result = (r.status, dict(r.headers), r.read(max_body).decode("utf-8", "replace"))
         except urllib.error.HTTPError as e:
             try:
                 b = e.read(max_body).decode("utf-8", "replace")
             except Exception:
                 b = ""
-            return e.code, dict(getattr(e, "headers", {}) or {}), b
+            result = (e.code, dict(getattr(e, "headers", {}) or {}), b)
         except Exception:
-            return 0, {}, ""
+            result = (0, {}, "")
+        guard.after(m, url, result[0])
+        return result
     return fetch
 
 
