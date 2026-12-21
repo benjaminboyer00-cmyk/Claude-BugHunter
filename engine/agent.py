@@ -21,11 +21,55 @@ BURP_TOOLS = [
 SHELL_TOOLS = ["Bash(curl:*)", "Bash(python3:*)", "Bash(jq:*)", "Bash(openssl:*)", "Bash(base64:*)"]
 
 
+def network_isolation_status():
+    """Honest assessment of whether the autonomous agent's network egress is actually
+    confined (audit §1.6). The agent runs curl / python3 / openssl / Burp MCP under
+    bypassPermissions; NONE of that is sandboxed by this process. Real confinement needs
+    an environment control — a network namespace, a container, a firewall that blocks
+    direct egress, or an egress proxy that enforces scope at connect time. We can only
+    DETECT that the operator declared one; we cannot create it here. Returns
+    (isolated: bool, how: str)."""
+    proxy = os.environ.get("CBH_EGRESS_PROXY") or os.environ.get("HTTPS_PROXY") \
+        or os.environ.get("https_proxy")
+    if os.environ.get("CBH_AGENT_ISOLATED", "").lower() in ("1", "true", "yes"):
+        return True, os.environ.get("CBH_AGENT_ISOLATION_HOW", "operator-asserted")
+    if os.environ.get("CBH_AGENT_NETNS"):
+        return True, f"netns:{os.environ['CBH_AGENT_NETNS']}"
+    if proxy:
+        # a proxy alone is NOT sufficient (a tool can ignore it / connect directly); the
+        # operator must also block direct egress. Treated as isolated only when they say so.
+        return False, f"egress-proxy-set-but-unenforced:{proxy}"
+    return False, "none"
+
+
 def run_agent(task, skills_on=False, model="claude-sonnet-4-6", max_turns=40, timeout=600):
     # skills OFF by default: the eval showed they add ~0 capability but cost ~12-15k tokens/agent.
     has_burp = os.path.exists(MCP_CONFIG)
     config = MCP_CONFIG if has_burp else '{"mcpServers":{}}'
     allowed_tools = SHELL_TOOLS + (BURP_TOOLS if has_burp else [])
+
+    # §1.6: the agent can emit network traffic via its shell tools and Burp MCP that this
+    # process cannot gate. Make the protection status explicit; never present the mode as
+    # scope-safe when egress is unconfined. Refuse outright if the operator demands it.
+    isolated, how = network_isolation_status()
+    require = os.environ.get("CBH_AGENT_REQUIRE_ISOLATION", "").lower() in ("1", "true", "yes")
+    if not isolated:
+        if require:
+            return {"result": "", "error": f"network-isolation-unavailable:{how}",
+                    "scope_safe": False, "duration_s": 0.0}
+        print("[agent] WARNING: autonomous agent network egress is NOT confined "
+              f"(isolation={how}). curl/python3/openssl/Burp MCP can reach ANY host — this "
+              "mode is NOT scope-safe. Run under a network namespace / container / egress "
+              "firewall, or set CBH_AGENT_REQUIRE_ISOLATION=1 to refuse unconfined runs. "
+              "Scope is enforced only as a post-hoc audit here, not prevented.",
+              file=__import__("sys").stderr)
+
+    env = dict(os.environ)
+    proxy = os.environ.get("CBH_EGRESS_PROXY")
+    if proxy:   # best-effort: route the agent's tools through the declared egress proxy
+        env.setdefault("HTTPS_PROXY", proxy)
+        env.setdefault("HTTP_PROXY", proxy)
+
     cmd = ["claude", "-p", task,
            "--mcp-config", config, "--strict-mcp-config",
            "--permission-mode", "bypassPermissions",
@@ -36,7 +80,7 @@ def run_agent(task, skills_on=False, model="claude-sonnet-4-6", max_turns=40, ti
         cmd.append("--disable-slash-commands")
     t0 = time.time()
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         return {"result": "", "error": "timeout", "duration_s": round(time.time() - t0, 1)}
     except (FileNotFoundError, OSError) as e:
@@ -68,6 +112,7 @@ def run_agent(task, skills_on=False, model="claude-sonnet-4-6", max_turns=40, ti
             error = f"exit:{p.returncode}"
         return {"result": res, "cost_usd": d.get("total_cost_usd"),
                 "num_turns": d.get("num_turns"), "error": error,
+                "scope_safe": isolated,
                 "duration_s": round(time.time() - t0, 1)}
     except Exception as e:
         return {"result": p.stdout[:300], "error": f"parse:{e}", "duration_s": round(time.time() - t0, 1)}
@@ -140,4 +185,12 @@ if __name__ == "__main__":
     assert extract_json('text {"x": "y"} more') == {"x": "y"}
     assert extract_json("no json here") is None
     assert extract_json('first {"a":1} then ```json\n{"b":2}\n```') == {"b": 2}  # prefers fenced/last
+    # §1.6: default environment is NOT isolated and must not be reported scope-safe
+    for _k in ("CBH_AGENT_ISOLATED", "CBH_AGENT_NETNS", "CBH_EGRESS_PROXY",
+               "HTTPS_PROXY", "https_proxy"):
+        os.environ.pop(_k, None)
+    assert network_isolation_status() == (False, "none")
+    os.environ["CBH_AGENT_ISOLATED"] = "1"
+    assert network_isolation_status()[0] is True
+    os.environ.pop("CBH_AGENT_ISOLATED")
     print("agent.py extractor self-test: PASS")
