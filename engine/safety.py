@@ -49,13 +49,24 @@ def recon_concurrency():
 class CircuitBreaker:
     """Trip after `threshold` CONSECUTIVE discouraging responses from one host.
 
-    A discouraging response is a rate-limit (429), a server error/overload
-    (502/503/504) or no response at all (0 == timeout/connection error). Any
-    other code — including 401/403, which are the correct answer from a secured
-    endpoint — resets the streak. Deterministic: feed it codes with record().
+    A discouraging response is a rate-limit (429), a request timeout (408), ANY
+    server error (all of 500-599, overload or otherwise) or no response at all
+    (0 == timeout/connection error). Any other code — including 401/403, which
+    are the correct answer from a secured endpoint — resets the streak.
+    Deterministic: feed it codes with record().
     """
 
-    TRIP_CODES = frozenset({0, 429, 502, 503, 504})
+    # Explicit discrete discouraging codes; 5xx is covered by range in _discouraging().
+    TRIP_CODES = frozenset({0, 408, 429, 500, 501, 502, 503, 504})
+
+    @classmethod
+    def _discouraging(cls, code):
+        """True for a code that should advance the trip streak: 0, 408, 429, or any 5xx."""
+        try:
+            c = int(code)
+        except (TypeError, ValueError):
+            return True   # unparseable == no usable response
+        return c in (0, 408, 429) or (500 <= c <= 599)
 
     def __init__(self, threshold=5):
         if threshold < 1:
@@ -69,7 +80,7 @@ class CircuitBreaker:
         it stays tripped (latching) so callers can check the return or .tripped."""
         if self.tripped:
             return True
-        if code in self.TRIP_CODES:
+        if self._discouraging(code):
             self._streak += 1
             if self._streak >= self.threshold:
                 self.tripped = True

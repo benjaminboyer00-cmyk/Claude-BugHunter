@@ -52,3 +52,91 @@ class TestHttpGuard(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --------------------------------------------- audit P1 §5/§6: concurrency + journal
+import threading
+import time as _time
+import json as _json
+
+
+def test_concurrent_requests_respect_rate_same_host():
+    g = cli._HttpGuard(rate=200)                 # interval 5ms
+    url = "http://93.184.216.34/x"               # real (non-loopback) host
+    start = _time.monotonic()
+    ts = [threading.Thread(target=lambda: g.before(url)) for _ in range(6)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    elapsed = _time.monotonic() - start
+    # 6 sends at 5ms spacing -> at least ~5 intervals must have elapsed (no bypass)
+    assert elapsed >= 5 * 0.005 * 0.9, elapsed
+
+
+def test_distinct_hosts_are_independent():
+    g = cli._HttpGuard(rate=20)                  # interval 50ms
+    # first reserve a slot on host A, then host B must not wait on A's interval
+    g.before("http://93.184.216.34/x")
+    start = _time.monotonic()
+    g.before("http://198.51.100.7/x")            # different host
+    assert (_time.monotonic() - start) < 0.04
+
+
+def test_loopback_not_throttled():
+    g = cli._HttpGuard(rate=1)                   # 1s interval would be obvious
+    start = _time.monotonic()
+    for _ in range(3):
+        g.before("http://127.0.0.1:8000/x")
+    assert (_time.monotonic() - start) < 0.2
+
+
+def test_private_host_is_throttled():
+    g = cli._HttpGuard(rate=100)                 # interval 10ms
+    start = _time.monotonic()
+    g.before("http://10.1.2.3/x")
+    g.before("http://10.1.2.3/x")
+    assert (_time.monotonic() - start) >= 0.009   # private != loopback -> throttled
+
+
+def test_journal_redacts_secrets_and_records_blocked():
+    import os
+    logp = os.path.join("/tmp/claude-1000/s/391830955263/scratchpad", "httpguard_audit.jsonl")
+    if os.path.exists(logp):
+        os.remove(logp)
+    g = cli._HttpGuard(rate=None, log_path=logp)
+    g.after("GET", "http://127.0.0.1/cb?access_token=CANARYTOKEN123&page=2", 200)
+    g.blocked("POST", "http://u:p@93.184.216.34/x?code=OAUTHCODE999", "no-scope:remote-refused")
+    with open(logp, encoding="utf-8") as f:
+        raw = f.read()
+    assert "CANARYTOKEN123" not in raw
+    assert "OAUTHCODE999" not in raw
+    assert "u:p@" not in raw                      # userinfo stripped
+    assert "<redacted>" in raw
+    events = [_json.loads(l) for l in raw.splitlines()]
+    assert any(e["result"] == "blocked" for e in events)
+    assert any(e["result"] == "sent" and e["status"] == 200 for e in events)
+    # restrictive perms
+    assert (os.stat(logp).st_mode & 0o777) == 0o600
+
+
+def test_concurrent_journal_is_valid_jsonl():
+    import os
+    logp = os.path.join("/tmp/claude-1000/s/391830955263/scratchpad", "httpguard_concurrent.jsonl")
+    if os.path.exists(logp):
+        os.remove(logp)
+    g = cli._HttpGuard(rate=None, log_path=logp)
+
+    def worker(i):
+        g.after("GET", f"http://127.0.0.1/r{i}", 200)
+
+    ts = [threading.Thread(target=worker, args=(i,)) for i in range(20)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    with open(logp, encoding="utf-8") as f:
+        lines = [l for l in f.read().splitlines() if l.strip()]
+    assert len(lines) == 20
+    for l in lines:
+        _json.loads(l)                            # every line parses

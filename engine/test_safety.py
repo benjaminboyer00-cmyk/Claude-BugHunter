@@ -79,3 +79,28 @@ def test_breaker_bad_threshold():
     import pytest
     with pytest.raises(ValueError):
         safety.CircuitBreaker(threshold=0)
+
+
+def test_breaker_trips_on_all_5xx():
+    for code in (500, 501, 505, 530, 599):
+        cb = safety.CircuitBreaker(threshold=2)
+        assert cb.record(code) is False
+        assert cb.record(code) is True, code
+
+
+def test_breaker_trips_on_408_timeout():
+    cb = safety.CircuitBreaker(threshold=2)
+    assert cb.record(408) is False
+    assert cb.record(408) is True
+
+
+def test_breaker_ignores_auth_codes():
+    cb = safety.CircuitBreaker(threshold=2)
+    for _ in range(5):
+        assert cb.record(401) is False
+        assert cb.record(403) is False
+
+
+def test_breaker_unparseable_code_counts_as_no_response():
+    cb = safety.CircuitBreaker(threshold=1)
+    assert cb.record(None) is True

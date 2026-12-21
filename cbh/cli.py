@@ -1278,6 +1278,30 @@ def _is_lab_host_url(url):
         return False
 
 
+_LOG_SECRET_PARAMS = frozenset({
+    "token", "access_token", "refresh_token", "id_token", "code", "session", "session_id",
+    "sid", "api_key", "apikey", "key", "secret", "client_secret", "password", "passwd",
+    "pwd", "auth", "authorization", "jwt", "otp", "mfa", "sig", "signature", "state",
+})
+
+
+def _redact_url_for_log(url):
+    """Redact a URL before it is written to the HTTP journal (audit P1 §6): strip any
+    userinfo, and replace the value of a sensitive query parameter with <redacted>.
+    Keeps the host/path/benign params for analysis. Over-redacts rather than leak."""
+    try:
+        p = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "<unparseable-url>"
+    netloc = p.hostname or ""
+    if p.port:
+        netloc += f":{p.port}"                         # userinfo dropped
+    pairs = urllib.parse.parse_qsl(p.query, keep_blank_values=True)
+    out = [(k, "<redacted>" if k.lower() in _LOG_SECRET_PARAMS else v) for k, v in pairs]
+    query = urllib.parse.urlencode(out, safe="<>")   # keep the <redacted> marker readable
+    return urllib.parse.urlunsplit((p.scheme, netloc, p.path, query, ""))  # fragment dropped
+
+
 def _load_netguard():
     """engine/netguard.py — central network policy (clone mode). Returns module or None."""
     engine_dir = REPO_ROOT / "engine"
@@ -1349,56 +1373,95 @@ class _HttpGuard:
     journal every request as JSONL. The breaker trips a host after repeated 0/429/5xx."""
 
     def __init__(self, rate=None, log_path=None, breaker_threshold=5):
+        import threading  # noqa: PLC0415
         self.min_interval = (1.0 / float(rate)) if rate else 0.0
         self.log_path = log_path if log_path is not None else os.environ.get("CBH_HTTP_LOG")
         self.threshold = breaker_threshold
-        self._last = {}          # host -> last send monotonic ts
+        self._last = {}          # host -> last RESERVED send monotonic ts
         self._breakers = {}      # host -> CircuitBreaker
+        self._lock = threading.Lock()   # serialises slot reservation + breaker state
+        self._seq = 0            # per-request id for the journal
+        if self.log_path:
+            self._setup_log()
+
+    def _setup_log(self):
+        """Create the journal with restrictive perms (0600) and verify it is writable
+        before any request. If CBH_HTTP_LOG_REQUIRED is set and it is not, refuse to run
+        the network phase rather than silently dropping audit events (§6.3)."""
+        required = os.environ.get("CBH_HTTP_LOG_REQUIRED", "").lower() in ("1", "true", "yes")
+        try:
+            fd = os.open(self.log_path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+            os.close(fd)
+            try:
+                os.chmod(self.log_path, 0o600)
+            except OSError:
+                pass
+        except OSError as e:
+            msg = f"[http-guard] cannot write audit log {self.log_path!r}: {e}"
+            if required:
+                raise RuntimeError(msg + " (CBH_HTTP_LOG_REQUIRED is set)")
+            print(msg + " — journalling disabled", file=sys.stderr)
+            self.log_path = None
+
+    def _journal(self, event):
+        if not self.log_path:
+            return
+        try:
+            with open(self.log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(event) + "\n")
+        except OSError:
+            pass
 
     @staticmethod
     def _host(url):
         return urllib.parse.urlparse(url).hostname or ""
 
     def before(self, url):
-        """Return False to refuse the send (host circuit open); else throttle and allow."""
+        """Return False to refuse the send (host circuit open); else throttle and allow.
+        Thread-safe: concurrent workers reserve distinct, interval-spaced slots for the
+        same host under a lock, so no combination of threads can exceed CBH_HTTP_RATE.
+        Different hosts stay independent, and the actual sleep happens outside the lock."""
         host = self._host(url)
-        cb = self._breakers.get(host)
-        if cb is not None and getattr(cb, "tripped", False):
-            return False
+        with self._lock:
+            cb = self._breakers.get(host)
+            if cb is not None and getattr(cb, "tripped", False):
+                return False
         if self.min_interval and not _is_loopback_url(url):
-            wait = self.min_interval - (time.monotonic() - self._last.get(host, 0.0))
+            with self._lock:
+                now = time.monotonic()
+                start = max(now, self._last.get(host, 0.0) + self.min_interval)
+                self._last[host] = start           # reserve this slot atomically
+            wait = start - time.monotonic()
             if wait > 0:
-                time.sleep(wait)
-            self._last[host] = time.monotonic()
+                time.sleep(wait)                    # sleep outside the lock
         return True
 
+    def _next_id(self):
+        with self._lock:
+            self._seq += 1
+            return self._seq
+
     def blocked(self, method, url, reason):
-        """Journal a request that the network policy refused (never reached the host)."""
-        if self.log_path:
-            try:
-                with open(self.log_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps({"ts": round(time.time(), 3), "method": method,
-                                        "host": self._host(url), "status": "blocked",
-                                        "reason": reason}) + "\n")
-            except OSError:
-                pass
+        """Journal a request that the network policy refused (never reached the host).
+        Proves a blocked attempt without the request ever touching the target."""
+        self._journal({"ts": round(time.time(), 3), "id": self._next_id(), "method": method,
+                       "host": self._host(url), "url": _redact_url_for_log(url),
+                       "result": "blocked", "status": None, "reason": reason})
 
     def after(self, method, url, status):
         host = self._host(url)
-        cb = self._breakers.get(host)
-        if cb is None:
-            cb = _new_circuit_breaker(self.threshold)
+        with self._lock:
+            cb = self._breakers.get(host)
+            if cb is None:
+                cb = _new_circuit_breaker(self.threshold)
+                if cb is not None:
+                    self._breakers[host] = cb
             if cb is not None:
-                self._breakers[host] = cb
-        if cb is not None:
-            cb.record(status)
-        if self.log_path:
-            try:
-                with open(self.log_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps({"ts": round(time.time(), 3), "method": method,
-                                        "url": url, "status": status}) + "\n")
-            except OSError:
-                pass
+                cb.record(status)
+            tripped = bool(cb and getattr(cb, "tripped", False))
+        self._journal({"ts": round(time.time(), 3), "id": self._next_id(), "method": method,
+                       "host": host, "url": _redact_url_for_log(url), "result": "sent",
+                       "status": status, "circuit_open": tripped})
 
 
 def cmd_authz(args: argparse.Namespace) -> int:
