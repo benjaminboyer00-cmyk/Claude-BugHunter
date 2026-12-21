@@ -36,3 +36,42 @@ class TestRedaction(unittest.TestCase):
                             '"h":"deadbeefdeadbeefdeadbeefdeadbeef"}')
         self.assertIn("<redacted-jwt>", out); self.assertIn("<redacted-email>", out)
         self.assertIn("<redacted-hash>", out)
+
+
+# ---------------------------------- audit P2 §7.5: leak-canary battery (pytest-style)
+_CANARIES = ["CANARY_PASSWORD_123", "CANARY_ACCESS_TOKEN_456", "CANARY_REFRESH_789",
+             "CANARY_SESSION_012", "CANARY_SECRET_345"]
+_JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJjYW5hcnkifQ.ABCdefGHIjklMNOpqrSTUvwxYZ0123456789a"
+_EMAIL = "canary.user@example.com"
+_APIKEY = "CANARY_APIKEY_PLACEHOLDER_000"
+
+
+def test_canary_structured_json_all_gone():
+    import json
+    body = json.dumps({"password": _CANARIES[0], "access_token": _CANARIES[1],
+                       "refresh_token": _CANARIES[2],
+                       "nested": {"session": _CANARIES[3], "deep": {"secret": _CANARIES[4]}},
+                       "list": [{"api_key": _APIKEY}],
+                       "numeric_secret": {"access_token": 999999}, "benign": "keep-me"})
+    out = c.redact_body(body)
+    for canary in _CANARIES + [_APIKEY]:
+        assert canary not in out, canary
+    assert "keep-me" in out and "999999" not in out
+
+
+def test_canary_jwt_email_hash_gone():
+    import json
+    out = c.redact_body(json.dumps({"note": "x " + _JWT + " " + _EMAIL, "sig": "a" * 40}))
+    assert _JWT not in out and _EMAIL not in out and "a" * 40 not in out
+
+
+def test_canary_url_and_headers_gone():
+    import json
+    u = c.redact_url("https://a.test/cb?code=CANARY_OAUTH&access_token=" + _CANARIES[1] + "&page=2")
+    assert "CANARY_OAUTH" not in u and _CANARIES[1] not in u and "page=2" in u
+    hdrs = {"Authorization": "Bearer " + _CANARIES[1], "Cookie": "sid=" + _CANARIES[3],
+            "X-Api-Key": _APIKEY, "X-Request-ID": "req-123"}
+    blob = json.dumps(c.redact_headers(hdrs, {"Bearer " + _CANARIES[1]: "A"}))
+    for canary in (_CANARIES[1], _CANARIES[3], _APIKEY):
+        assert canary not in blob, canary
+    assert "req-123" in blob

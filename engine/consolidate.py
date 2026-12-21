@@ -272,10 +272,48 @@ def redact_headers(headers, id_by_auth):
     return out
 
 
+# canonical sensitive field names (separators removed) for the structured JSON pass —
+# matched on the WHOLE normalised key so a benign field that merely contains one of these
+# words (author, token_count, encode, ...) is NOT redacted (§7.2).
+_SECRET_FIELD_NAMES = frozenset({
+    "password", "passwd", "pwd", "secret", "clientsecret", "accesstoken", "refreshtoken",
+    "idtoken", "sessiontoken", "sessionid", "session", "csrftoken", "csrf", "xsrf",
+    "apikey", "apisecret", "privatekey", "otp", "mfa", "signature", "authorization",
+    "auth", "token", "xauthtoken", "xaccesstoken", "bearer", "cookie", "setcookie",
+})
+
+
+def _norm_field(name):
+    return re.sub(r"[^a-z0-9]", "", str(name).lower())
+
+
+def _redact_struct(obj):
+    """Recursively redact the VALUE of any sensitive field in parsed JSON, whatever its
+    type (string, number, bool, object, array). Field names are normalised first."""
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            out[k] = "<redacted-secret>" if _norm_field(k) in _SECRET_FIELD_NAMES \
+                else _redact_struct(v)
+        return out
+    if isinstance(obj, list):
+        return [_redact_struct(x) for x in obj]
+    return obj
+
+
 def redact_body(text):
     if text is None:
         return None
     s = text if isinstance(text, str) else str(text)
+    # structured pass first: handles sensitive values of any type (numbers/bools/nested)
+    parsed = _try_json(s)
+    if isinstance(parsed, (dict, list)):
+        import json as _json  # noqa: PLC0415
+        try:
+            s = _json.dumps(_redact_struct(parsed), separators=(",", ":"))  # compact
+        except (TypeError, ValueError):
+            pass
+    # value-level regex pass: non-JSON bodies, and patterns inside benign string leaves
     s = _JSON_SECRET.sub(r"\1<redacted-secret>\3", s)   # sensitive JSON field values
     s = _PARAM_SECRET.sub(r"\1<redacted-param>", s)      # query/form secret params
     s = _JWT.sub("<redacted-jwt>", s)
