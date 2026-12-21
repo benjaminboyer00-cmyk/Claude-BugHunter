@@ -1222,19 +1222,28 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _make_authz_fetch(allow_intrusive=False, timeout=8, max_body=200000, guard=None):
+def _make_authz_fetch(scope=None, allow_intrusive=False, timeout=8, max_body=200000,
+                      guard=None, allow_private_lab=False):
     """Build a deterministic fetch(method, url, headers) for authz, using urllib.
-    Non-destructive by default: a mutating method is refused (status 0) unless
-    allow_intrusive. Does not follow redirects. Reads at most max_body bytes.
-    Per-host throttled + circuit-broken + journalled via a shared _HttpGuard."""
+    Every request is authorised by netguard BEFORE being sent (scheme/userinfo/scope/
+    method, fail-closed with no scope). Does not follow redirects. Reads at most
+    max_body bytes. Per-host throttled + circuit-broken + journalled via a shared _HttpGuard."""
     opener = urllib.request.build_opener(_NoRedirect())
     guard = guard or _HttpGuard(rate=_http_rate_default())
+    ng = _load_netguard()
 
     def fetch(method, url, headers):
         m = (method or "GET").upper()
-        if m not in _AUTHZ_SAFE and not allow_intrusive:
-            return 0, {}, ""   # refused: mutating method, non-destructive default
+        if ng is not None:
+            ok, why = ng.authorize_request(url, m, scope, allow_intrusive=allow_intrusive,
+                                           allow_private_lab=allow_private_lab)
+            if not ok:
+                guard.blocked(m, url, why)
+                return 0, {}, ""   # refused by network policy — never sent
+        elif m not in _AUTHZ_SAFE and not allow_intrusive:
+            return 0, {}, ""
         if not guard.before(url):
+            guard.blocked(m, url, "circuit-open")
             return 0, {}, ""   # host circuit open (repeated 0/429/5xx)
         req = urllib.request.Request(url, method=m, headers=dict(headers or {}))
         try:
@@ -1265,6 +1274,36 @@ def _is_lab_host_url(url):
     try:
         ip = ipaddress.ip_address(host)
         return ip.is_loopback or ip.is_private
+    except ValueError:
+        return False
+
+
+def _load_netguard():
+    """engine/netguard.py — central network policy (clone mode). Returns module or None."""
+    engine_dir = REPO_ROOT / "engine"
+    if not (engine_dir / "netguard.py").is_file():
+        return None
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+    try:
+        import netguard as ng  # noqa: PLC0415
+        return ng
+    except ImportError:
+        return None
+
+
+def _is_loopback_url(url):
+    """True only for loopback (localhost / 127.0.0.0-8 / ::1). Unlike a lab classifier,
+    an RFC-1918 private address is NOT loopback (it must be rate-limited by default)."""
+    ng = _load_netguard()
+    if ng is not None:
+        return ng.classify_host(url).get("loopback", False)
+    host = urllib.parse.urlparse(url).hostname or ""
+    if host == "localhost":
+        return True
+    try:
+        import ipaddress  # noqa: PLC0415
+        return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
 
@@ -1326,12 +1365,23 @@ class _HttpGuard:
         cb = self._breakers.get(host)
         if cb is not None and getattr(cb, "tripped", False):
             return False
-        if self.min_interval and not _is_lab_host_url(url):
+        if self.min_interval and not _is_loopback_url(url):
             wait = self.min_interval - (time.monotonic() - self._last.get(host, 0.0))
             if wait > 0:
                 time.sleep(wait)
             self._last[host] = time.monotonic()
         return True
+
+    def blocked(self, method, url, reason):
+        """Journal a request that the network policy refused (never reached the host)."""
+        if self.log_path:
+            try:
+                with open(self.log_path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"ts": round(time.time(), 3), "method": method,
+                                        "host": self._host(url), "status": "blocked",
+                                        "reason": reason}) + "\n")
+            except OSError:
+                pass
 
     def after(self, method, url, status):
         host = self._host(url)
@@ -1380,7 +1430,7 @@ def cmd_authz(args: argparse.Namespace) -> int:
         print("[authz] WARNING: no scope.md given — targets are NOT scope-gated. "
               "Pass --scope for a real engagement.", file=sys.stderr)
 
-    fetch = _make_authz_fetch(allow_intrusive=args.allow_intrusive)
+    fetch = _make_authz_fetch(scope=scope_obj, allow_intrusive=args.allow_intrusive)
     matrix = authz_engine.probe_matrix(identities, targets, fetch, scope=scope_obj)
     rep = authz_engine.report(matrix)
 
@@ -1436,22 +1486,33 @@ def _load_workflow_engine():
     return workflow_engine, scope_engine
 
 
-def _make_workflow_fetch(scope=None, allow_intrusive=False, timeout=8, max_body=200000, guard=None):
-    """fetch(method, url, headers, body) for the workflow engine: JSON body, scope-gated,
-    non-destructive by default (mutating methods refused unless allow_intrusive), no redirects,
+def _make_workflow_fetch(scope=None, allow_intrusive=False, timeout=8, max_body=200000,
+                         guard=None, allow_private_lab=False):
+    """fetch(method, url, headers, body) for the workflow engine: JSON body. Every request
+    is authorised by netguard BEFORE being sent (scheme/userinfo/scope/method, fail-closed
+    with no scope — an intrusive write is allowed only to loopback). No redirects,
     per-host throttled + circuit-broken + journalled via a shared _HttpGuard."""
     opener = urllib.request.build_opener(_NoRedirect())
     guard = guard or _HttpGuard(rate=_http_rate_default())
+    ng = _load_netguard()
 
     def fetch(method, url, headers, body):
         m = (method or "GET").upper()
-        if scope is not None and not scope.in_scope_host(url):
-            return 0, {}, ""   # out of scope — never sent
-        if m not in _AUTHZ_SAFE and not allow_intrusive:
-            return 0, {}, ""   # refused: mutating method, non-destructive default
-        if scope is None and m not in _AUTHZ_SAFE and not _is_lab_host_url(url):
-            return 0, {}, ""   # no scope.md -> intrusive write allowed only to a local lab host
+        if ng is not None:
+            ok, why = ng.authorize_request(url, m, scope, allow_intrusive=allow_intrusive,
+                                           allow_private_lab=allow_private_lab)
+            if not ok:
+                guard.blocked(m, url, why)
+                return 0, {}, ""   # refused by network policy — never sent
+        else:
+            if scope is not None and not scope.in_scope_host(url):
+                return 0, {}, ""
+            if m not in _AUTHZ_SAFE and not allow_intrusive:
+                return 0, {}, ""
+            if scope is None and m not in _AUTHZ_SAFE and not _is_lab_host_url(url):
+                return 0, {}, ""
         if not guard.before(url):
+            guard.blocked(m, url, "circuit-open")
             return 0, {}, ""   # host circuit open (repeated 0/429/5xx)
         hdrs = dict(headers or {})
         data = None
@@ -1579,7 +1640,7 @@ def cmd_correlate(args: argparse.Namespace) -> int:
     elif not scope_md:
         print("[correlate] WARNING: no scope.md given — endpoints are NOT scope-gated.", file=sys.stderr)
 
-    fetch = _make_authz_fetch(allow_intrusive=args.allow_intrusive)
+    fetch = _make_authz_fetch(scope=scope_obj, allow_intrusive=args.allow_intrusive)
     by_name = {i["name"]: i for i in identities}
 
     section("correlate — cross-endpoint correlation")
@@ -1734,7 +1795,7 @@ def cmd_appmodel(args: argparse.Namespace) -> int:
         observations.extend(am.recon_observations(plan["recon_urls"]))
     # 3) live read-only probing per identity
     if seeds:
-        fetch = _make_authz_fetch(allow_intrusive=False)
+        fetch = _make_authz_fetch(scope=scope_obj, allow_intrusive=False)
         observations.extend(am.observe(identities, seeds, fetch, scope=scope_obj))
 
     model = am.build_model(observations, identities=identities)
