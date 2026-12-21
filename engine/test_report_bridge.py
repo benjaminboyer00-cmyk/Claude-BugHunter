@@ -128,3 +128,49 @@ class TestGating(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ==============================================================================
+# Item 2 — family-specific reporting (no blanket 403/404; CVSS as a proposal)
+# ==============================================================================
+def _stateful_finding(family, cls, **pocextra):
+    poc = {"preconditions": [], "requires_reset": True,
+           "identities_needed": [{"name": "owner", "token": "<redacted>"}],
+           "verdict_checks": ["violation confirmée"],
+           "impact": "action confirmée",
+           "steps": [{"method": "PUT", "url": "http://127.0.0.1/r/1",
+                      "req_headers": {}, "req_body": None, "status": 200,
+                      "resp_excerpt": "{}", "as": "owner"}]}
+    poc.update(pocextra)
+    return {"rc_id": "rc-x", "class_family": family, "endpoint_template": "PUT /r/{id}",
+            "authz_dimension": "n/a", "reproduced": True, "replay_kind": "stateful-reset-verified",
+            "reason": "", "members": [{"card_id": "C1"}], "poc": poc}
+
+
+class TestFamilyReporting(unittest.TestCase):
+    def test_accumulation_expectation_is_not_403(self):
+        md = rb.build_md(_stateful_finding("accumulation", "accumulation",
+                                           postcondition={"ok": True, "detail": "final balance=-100 < floor 0"}))
+        self.assertNotIn("403/404", md["exploitation"])
+        self.assertIn("plancher métier", md["exploitation"])
+        self.assertIn("confirmant la violation", md["exploitation"])   # uses postcondition detail
+        self.assertIn("plancher métier", md["impact"])
+
+    def test_state_lock_expectation_is_terminal_state(self):
+        md = rb.build_md(_stateful_finding("state-lock", "conditional-lock"))
+        self.assertNotIn("403/404", md["exploitation"])
+        self.assertIn("état terminal", md["exploitation"])
+        self.assertIn("verrou contourné", md["impact"])
+
+    def test_authz_family_still_uses_403(self):
+        md = rb.build_md(_finding())   # broken-object-authz
+        self.assertIn("403/404", md["exploitation"])
+
+    def test_dimension_note_only_for_authz_families(self):
+        md = rb.build_md(_stateful_finding("accumulation", "accumulation"))
+        for note in ("inter-tenant", "inter-utilisateur", "contournement du contrôle de propriété"):
+            self.assertNotIn(note, md["impact"])
+
+    def test_cvss_is_marked_proposal(self):
+        _, j = rb.propose_cvss_base(_finding(), _finding()["poc"])
+        self.assertTrue(any("PROPOSITION" in x for x in j))

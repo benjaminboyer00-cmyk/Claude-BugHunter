@@ -33,6 +33,30 @@ _DIM_NOTE = {
     "n/a": "",
 }
 
+# What SHOULD have happened, per root-cause family (used in the Exploitation step's
+# expected-vs-observed). Only the authz families expect a 403/404 refusal.
+_EXPECTED_BY_FAMILY = {
+    "broken-object-authz": "la ressource d'une autre identité aurait dû être refusée (403/404)",
+    "divergent-authz": "l'accès refusé sur un endpoint équivalent aurait dû l'être ici aussi (403/404)",
+    "residual": "après le changement d'autorisation, l'accès résiduel aurait dû être refusé (403)",
+    "state-lock": "une ressource en état terminal ne devait plus être modifiable ; la mutation "
+                  "aurait dû être refusée",
+    "accumulation": "l'action répétée ne devait pas franchir le plancher métier ; la valeur "
+                    "n'aurait pas dû passer sous le seuil",
+    "business": "l'invariant métier déclaré aurait dû rester respecté",
+}
+
+# Impact wording per family — strictly what the replay demonstrated, no extrapolation.
+_IMPACT_BY_FAMILY = {
+    "broken-object-authz": "Accès à un objet détenu par une autre identité, démontré par le rejeu",
+    "divergent-authz": "Autorisation incohérente entre endpoints équivalents, démontrée par le rejeu",
+    "residual": "Accès résiduel conservé après le changement d'autorisation, démontré par le rejeu",
+    "state-lock": "Mutation d'une ressource en état terminal (verrou contourné), démontrée par le rejeu",
+    "accumulation": "Franchissement du plancher métier par répétition d'une action légitime, "
+                    "démontré par le rejeu",
+    "business": "Violation d'un invariant métier, démontrée par le rejeu",
+}
+
 
 def is_verified(finding):
     return (finding.get("replay_kind") in VERIFIED_KINDS) and bool(finding.get("reproduced"))
@@ -133,20 +157,30 @@ def _exploitation(finding, poc):
     for i, s in enumerate(steps, 1):
         lines.append(f"{i}. En tant que `{s.get('as')}` : `{s['method']} {s['url']}` "
                      f"→ observé **{s['status']}**.")
-    # attendu vs observé au point de manifestation
-    lines.append(f"{len(steps)+1}. Attendu : la ressource d'une autre identité devait être refusée "
-                 f"(403/404). Observé : accès/action abouti (voir statuts ci-dessus).")
+    # attendu vs observé, propre à la famille de cause racine (plus de 403/404 systématique)
+    fam = finding.get("class_family")
+    expected = _EXPECTED_BY_FAMILY.get(fam, "le contrôle déclaré aurait dû empêcher cette action")
+    pc = (poc or {}).get("postcondition") or {}
+    observed = (f"état final confirmant la violation — {pc['detail']}"
+                if pc.get("ok") and pc.get("detail")
+                else "l'action a abouti (voir les statuts ci-dessus)")
+    lines.append(f"{len(steps)+1}. Attendu : {expected}. Observé : {observed}.")
     return "\n".join(lines)
 
 
 def _impact(finding, poc):
-    """Uniquement ce qui a été démontré. Aucune extrapolation, aucun 'could/may'."""
-    base = (poc or {}).get("impact") or "Comportement inter-identité confirmé par le rejeu."
-    dim = finding.get("authz_dimension") or "n/a"
-    note = _DIM_NOTE.get(dim, "")
-    out = base
-    if note:
-        out += f" ({note})"
+    """Uniquement ce qui a été démontré, formulé par famille. Aucune extrapolation, aucun 'could/may'."""
+    fam = finding.get("class_family")
+    out = _IMPACT_BY_FAMILY.get(fam) or (poc or {}).get("impact") or "Violation confirmée par le rejeu"
+    # la dimension n'a de sens que pour les familles d'autorisation
+    if fam in ("broken-object-authz", "divergent-authz"):
+        note = _DIM_NOTE.get(finding.get("authz_dimension") or "n/a", "")
+        if note:
+            out += f" ({note})"
+    # détail factuel du moteur, s'il ajoute une précision observée (champ sensible exposé, etc.)
+    moteur = (poc or {}).get("impact")
+    if moteur and "sensible" in moteur:
+        out += " ; " + moteur.split(";")[-1].strip()
     out += ("\n\n_(Impact métier chiffré — nombre d'objets/comptes réellement atteignables, "
             "sensibilité exacte de la donnée — à compléter par le hunter à partir du périmètre réel.)_")
     return out
@@ -166,6 +200,8 @@ def propose_cvss_base(finding, poc):
         pr, pr_j = "L", "une identité authentifiée faiblement privilégiée suffit (observé)"
     vector = f"AV:N/AC:L/PR:{pr}/UI:N/S:U/C:?/I:?/A:?"
     justifs = [
+        "PROPOSITION à valider — seules les métriques observées sont posées ; "
+        "ne pas soumettre sans contrôler chaque métrique et compléter C/I/A.",
         "AV:N — endpoint HTTP accessible par le réseau (observé)",
         "AC:L — rejeu direct, sans condition particulière (observé)",
         f"PR:{pr} — {pr_j}",
