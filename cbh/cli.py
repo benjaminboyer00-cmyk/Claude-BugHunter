@@ -1249,6 +1249,19 @@ def _make_authz_fetch(allow_intrusive=False, timeout=8, max_body=200000):
 _AUTHZ_SAFE = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
+def _is_lab_host_url(url):
+    """True only for loopback / RFC-1918 private hosts (an explicitly-local lab)."""
+    import ipaddress  # noqa: PLC0415
+    host = urllib.parse.urlparse(url).hostname or ""
+    if host in ("localhost", "::1"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_loopback or ip.is_private
+    except ValueError:
+        return False
+
+
 def cmd_authz(args: argparse.Namespace) -> int:
     """Differential authorization test from a plan JSON (identities + targets)."""
     authz_engine, scope_mod = _load_authz_engine()
@@ -1345,6 +1358,8 @@ def _make_workflow_fetch(scope=None, allow_intrusive=False, timeout=8, max_body=
             return 0, {}, ""   # out of scope — never sent
         if m not in _AUTHZ_SAFE and not allow_intrusive:
             return 0, {}, ""   # refused: mutating method, non-destructive default
+        if scope is None and m not in _AUTHZ_SAFE and not _is_lab_host_url(url):
+            return 0, {}, ""   # no scope.md -> intrusive write allowed only to a local lab host
         hdrs = dict(headers or {})
         data = None
         if body is not None:
@@ -1692,7 +1707,7 @@ def cmd_review(args: argparse.Namespace) -> int:
     elif not scope_md:
         print("[review] WARNING: no scope.md — probes are NOT scope-gated.", file=sys.stderr)
 
-    fetch = _make_workflow_fetch(allow_intrusive=args.allow_intrusive)
+    fetch = _make_workflow_fetch(scope=scope_obj, allow_intrusive=args.allow_intrusive)
     verdicts = rev.review_cards(cards, fetch, scope=scope_obj, allow_intrusive=args.allow_intrusive)
 
     section("review — adversarial verification (refute-first; confirm only survivors)")
@@ -1766,7 +1781,8 @@ def cmd_consolidate(args: argparse.Namespace) -> int:
     reset = None
     if args.lab_reset_url or args.lab_reset_cmd:
         reset = con.LabReset(reset_url=args.lab_reset_url, reset_method=args.lab_reset_method,
-                             reset_cmd=args.lab_reset_cmd)
+                             reset_cmd=args.lab_reset_cmd,
+                             allow_private=getattr(args, "lab_reset_allow_private", False))
     fetch = _make_workflow_fetch(scope=scope_obj, allow_intrusive=args.allow_intrusive) if require_replay else None
     emitted, findings, metrics = con.consolidate(
         verdicts, hypotheses, fetch, scope=scope_obj,
@@ -2501,6 +2517,9 @@ def main() -> int:
     p_con.add_argument("--lab-reset-cmd",
                        help="LAB-ONLY: shell command to reset state before each stateful replay "
                             "(refused unless every target host is loopback/private)")
+    p_con.add_argument("--lab-reset-allow-private", action="store_true",
+                       help="allow a reset URL on an RFC-1918 private lab address "
+                            "(default: loopback only; public is always refused)")
     p_con.add_argument("--emit-reports", choices=["h1", "hackerone", "yeswehack", "ywh"],
                        help="also emit a report draft per finding (reproduced -> submissible, "
                             "else a NON-VERIFIED stub carrying the reason)")

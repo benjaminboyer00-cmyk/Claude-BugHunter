@@ -313,3 +313,37 @@ def test_11_separate_stateless_stateful_rates():
                                       allow_intrusive=True, reset=_reset(lab.reset))
     assert "pct_rejouable_stateless" in m and "pct_rejouable_stateful" in m
     assert m["stateful_total"] == 1 and m["stateless_total"] == 0
+
+
+# ==============================================================================
+# Audit fix B — reset URL must itself be lab-local; redirects refused
+# ==============================================================================
+class _LabAnyReset(_StatefulLab):
+    """targets_all_lab() is satisfied (all targets loopback) so the ONLY thing gating
+    the reset is the reset_url check itself."""
+    pass
+
+
+def test_fixB_reset_url_allowed_loopback_default():
+    assert consolidate._reset_url_allowed("http://127.0.0.1:9/reset", False) is True
+    assert consolidate._reset_url_allowed("http://localhost/reset", False) is True
+
+
+def test_fixB_reset_url_public_always_refused():
+    assert consolidate._reset_url_allowed("http://evil.example.com/reset", False) is False
+    assert consolidate._reset_url_allowed("http://93.184.216.34/reset", True) is False
+
+
+def test_fixB_reset_url_private_needs_optin():
+    assert consolidate._reset_url_allowed("http://10.0.0.5/reset", False) is False   # default: loopback only
+    assert consolidate._reset_url_allowed("http://10.0.0.5/reset", True) is True     # explicit opt-in
+
+
+def test_fixB_public_reset_url_refused_even_when_targets_are_lab():
+    # targets all loopback -> targets_all_lab passes; the reset_url guard must still refuse.
+    lab = _StatefulLab()  # loopback base
+    reset = consolidate.LabReset(reset_url="http://attacker.example.com/reset")
+    _, findings, _ = consolidate.consolidate([_v("L1")], [_lock_card()], lab,
+                                             allow_intrusive=True, reset=reset)
+    assert findings[0]["replay_kind"] == "not-replayable"
+    assert findings[0]["reason"] == "reset:reset-url-nonlab"

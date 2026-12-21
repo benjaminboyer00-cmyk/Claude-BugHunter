@@ -21,6 +21,7 @@ No LLM, no paid API, no network except the operator-supplied fetch.
 """
 import hashlib
 import re
+import urllib.request
 from urllib.parse import urlparse
 
 try:
@@ -297,16 +298,44 @@ def targets_all_lab(card):
     return bool(urls) and all(is_lab_host(u) for u in urls)
 
 
+class _NoRedirectReset(urllib.request.HTTPRedirectHandler):
+    """A reset must never follow a 3xx: a redirect could bounce the request off-lab."""
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def _reset_url_allowed(url, allow_private):
+    """A reset URL must be loopback by default; an RFC-1918 private lab address is
+    allowed only with an explicit opt-in. A public address is always refused — a private
+    IP is not proof of a lab (it may be a corporate/prod network)."""
+    if not url:
+        return False
+    host = (urlparse(url).hostname or "") if "://" in url else ""
+    if host == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return True
+    return bool(allow_private and ip.is_private)
+
+
 class LabReset:
     """Explicit, operator-configured reset — the ONLY way a reset is ever performed.
     Built from a callable (tests), an HTTP URL, or a shell command. `reset(card)` is a
-    no-op refusal unless every target URL is a lab host (objective 1 & 7)."""
+    no-op refusal unless every target URL is a lab host (objective 1 & 7). An HTTP reset
+    additionally requires reset_url to be loopback (or a private lab with allow_private),
+    and never follows redirects."""
 
-    def __init__(self, reset_fn=None, reset_url=None, reset_method="POST", reset_cmd=None):
+    def __init__(self, reset_fn=None, reset_url=None, reset_method="POST", reset_cmd=None,
+                 allow_private=False):
         self.reset_fn = reset_fn
         self.reset_url = reset_url
         self.reset_method = reset_method
         self.reset_cmd = reset_cmd
+        self.allow_private = allow_private
 
     def reset(self, card):
         if not targets_all_lab(card):
@@ -315,10 +344,18 @@ class LabReset:
             if self.reset_fn is not None:
                 self.reset_fn()
             elif self.reset_url is not None:
-                import urllib.request  # noqa: PLC0415
+                if not _reset_url_allowed(self.reset_url, self.allow_private):
+                    return False, "reset-url-nonlab"   # reset endpoint itself must be local
+                import urllib.error  # noqa: PLC0415
+                opener = urllib.request.build_opener(_NoRedirectReset())
                 req = urllib.request.Request(self.reset_url, method=self.reset_method,
                                              data=b"" if self.reset_method != "GET" else None)
-                urllib.request.urlopen(req, timeout=8).read()
+                try:
+                    opener.open(req, timeout=8).read()
+                except urllib.error.HTTPError as e:
+                    if e.code in (301, 302, 303, 307, 308):
+                        return False, "reset-url-redirect-refused"
+                    return False, f"reset-failed:HTTP{e.code}"
             elif self.reset_cmd is not None:
                 import subprocess  # noqa: PLC0415
                 r = subprocess.run(self.reset_cmd, shell=True, capture_output=True, timeout=30)
