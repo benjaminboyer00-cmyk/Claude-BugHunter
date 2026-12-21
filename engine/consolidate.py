@@ -1,0 +1,651 @@
+#!/usr/bin/env python3
+"""consolidate.py — semantic consolidation of confirmed findings + autonomous HTTP PoC.
+
+Itération 1. Additive: reads the OUTPUT of the L1-L4 pipeline (verdicts.json +
+hypotheses.json) and never changes it. Two independent capabilities:
+
+  1. cluster()  — pure, no I/O. Groups confirmed cards by ROOT CAUSE, never merging
+     two findings merely because they share a URL, a class or a resource. A root
+     cause is a tuple (class_family, endpoint anchor, authz dimension); only cards
+     whose three components all coincide are merged. Same endpoint but a different
+     authorization dimension (e.g. cross-tenant BOLA vs intra-tenant per-user IDOR)
+     is NOT merged — it is kept separate and linked via related_rc_ids. Every member
+     card keeps its own evidence and provenance.
+
+  2. consolidate() — cluster + MANDATORY live replay (operator decision: a
+     consolidated finding is emitted only if its representative card REPRODUCES).
+     Replay re-runs review.review_card through a recording fetch, so the captured
+     request/response transcript becomes an autonomous, redacted, replayable PoC.
+
+No LLM, no paid API, no network except the operator-supplied fetch.
+"""
+import hashlib
+import re
+from urllib.parse import urlparse
+
+try:
+    import review
+except ImportError:  # packaged
+    from engine import review
+
+
+# ---------------------------------------------------------------- templating ---
+_NUM = re.compile(r"^\d+$")
+_UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_HEXLONG = re.compile(r"^[0-9a-fA-F]{12,}$")
+
+
+def templatize(url):
+    """Normalise a URL to a stable endpoint template: numeric / UUID / long-hex path
+    segments become `{id}`. Host and scheme are dropped so the template is stable
+    across identities and runs. `GET /rest/basket/13` -> `/rest/basket/{id}`."""
+    if not url:
+        return ""
+    path = urlparse(url).path if "://" in url else url.split("?")[0]
+    segs = path.split("/")
+    out = ["{id}" if (_NUM.match(s) or _UUID.match(s) or _HEXLONG.match(s)) else s for s in segs]
+    return "/".join(out) or "/"
+
+
+# ---------------------------------------------------------------- families ----
+_FAMILY = {
+    "horizontal-authz": "broken-object-authz",
+    "missing-owner-check": "broken-object-authz",
+    "divergent-authz": "divergent-authz",
+    "residual-access": "residual",
+    "conditional-lock": "state-lock",
+    "accumulation": "accumulation",
+    "business-invariant": "business",
+}
+_AUTHZ_FAMILIES = {"broken-object-authz", "divergent-authz"}
+
+
+def class_family(cls):
+    return _FAMILY.get(cls, cls or "unknown")
+
+
+def authz_dimension(verdict):
+    """The authorization dimension of a confirmed authz finding — what boundary was
+    crossed. cross-tenant > intra-tenant (per-user) > owner. 'n/a' for non-authz."""
+    if verdict.get("cross_tenant"):
+        return "cross-tenant"
+    if verdict.get("intra_tenant_isolation"):
+        return "intra-tenant"
+    return "owner"
+
+
+# ---------------------------------------------------------------- anchors -----
+def _plan(card):
+    return (card.get("compiled") or {}).get("plan") or {}
+
+
+def _mt(d, default_method="GET"):
+    """(method, template) from a {method,url} step dict."""
+    if not isinstance(d, dict):
+        return (default_method, templatize(d))
+    return (str(d.get("method", default_method)).upper(), templatize(d.get("url")))
+
+
+def endpoint_anchor(card):
+    """Hashable anchor identifying the broken control, plus a human endpoint label.
+    Reads the compiled plan per class (never guesses from the URL alone)."""
+    cls = card.get("class")
+    pl = _plan(card)
+    fam = class_family(cls)
+    if cls == "missing-owner-check":                       # correlate: sink is templated
+        tpl = templatize(pl.get("sink"))
+        return (("sink", "GET", tpl), f"GET {tpl}")
+    if cls == "horizontal-authz":
+        tgts = pl.get("targets") or [{}]
+        m, tpl = _mt(tgts[0])
+        return (("sink", m, tpl), f"{m} {tpl}")
+    if cls == "divergent-authz":
+        paths = tuple(sorted({templatize(t.get("url")) for t in (pl.get("targets") or [])}))
+        return (("divergent", paths), " vs ".join(paths))
+    if cls == "residual-access":
+        cap, ctrl = _mt(pl.get("capability")), _mt(pl.get("control"))
+        return (("residual", cap, ctrl),
+                f"{cap[0]} {cap[1]} (résiduel après {ctrl[0]} {ctrl[1]})")
+    if cls == "conditional-lock":
+        tpl, sf = templatize(pl.get("url")), pl.get("status_field")
+        return (("state-lock", tpl, sf), f"PUT {tpl} (champ état '{sf}')")
+    if cls == "accumulation":
+        act = pl.get("action")
+        m, tpl = _mt(act) if isinstance(act, dict) else ("POST", templatize(act))
+        fld = pl.get("field")
+        return (("accumulation", m, tpl, fld), f"{m} {tpl} (champ '{fld}')")
+    if cls == "business-invariant":
+        steps = pl.get("steps") or [{}]
+        m, tpl = _mt(steps[0])
+        return (("business", m, tpl), f"{m} {tpl}")
+    return ((fam, templatize((pl.get("targets") or [{}])[0].get("url") if pl.get("targets") else "")),
+            fam)
+
+
+def root_cause_key(card, verdict):
+    """(rc_id, rc_tuple, dimension). Stable across runs: rc_id is a short hash of the
+    canonical tuple (family, endpoint anchor, authz dimension)."""
+    fam = class_family(card.get("class"))
+    anchor, _label = endpoint_anchor(card)
+    dim = authz_dimension(verdict) if fam in _AUTHZ_FAMILIES else "n/a"
+    rc_tuple = (fam, anchor, dim)
+    rc_id = "rc-" + hashlib.sha1(repr(rc_tuple).encode()).hexdigest()[:10]
+    return rc_id, rc_tuple, dim
+
+
+# ---------------------------------------------------------------- clustering --
+_STATEFUL_FAMILIES = {"residual", "state-lock", "accumulation"}
+
+
+def _concrete_url(card):
+    pl = _plan(card)
+    for t in (pl.get("targets") or []):
+        if t.get("url"):
+            return t["url"]
+    for k in ("sink", "url"):
+        if pl.get(k):
+            return pl[k]
+    cap = pl.get("capability")
+    if isinstance(cap, dict):
+        return cap.get("url")
+    return None
+
+
+def cluster(verdicts, hypotheses):
+    """Group CONFIRMED verdicts by root cause. Pure: no I/O, no replay. Returns a list
+    of finding dicts, each preserving every member card's evidence and provenance."""
+    cards = {c.get("id"): c for c in hypotheses}
+    groups = {}          # rc_id -> finding
+    order = []
+    for v in verdicts:
+        if v.get("verdict") != "confirmed":
+            continue
+        card = cards.get(v.get("id"))
+        if not card:
+            continue
+        rc_id, rc_tuple, dim = root_cause_key(card, v)
+        fam = class_family(card.get("class"))
+        anchor, label = endpoint_anchor(card)
+        member = {
+            "card_id": v.get("id"),
+            "class": card.get("class"),
+            "concrete_url": _concrete_url(card),
+            "peer": v.get("peer"),
+            "via_id": v.get("via_id"),
+            "resource_owner_id": v.get("resource_owner_id"),
+            "checks": v.get("checks", []),
+            "impact_demonstrated": v.get("impact_demonstrated"),
+            "cross_tenant": v.get("cross_tenant"),
+            "intra_tenant_isolation": v.get("intra_tenant_isolation"),
+        }
+        if rc_id not in groups:
+            groups[rc_id] = {
+                "rc_id": rc_id,
+                "class_family": fam,
+                "endpoint_template": label,
+                "authz_dimension": dim,
+                "anchor": list(anchor) if isinstance(anchor, tuple) else anchor,
+                "members": [],
+                "representative": v.get("id"),
+                "related_rc_ids": [],
+                "cluster_hint": fam,
+                "reproduced": None,
+            }
+            order.append(rc_id)
+        groups[rc_id]["members"].append(member)
+
+    findings = [groups[r] for r in order]
+    # related_rc_ids: same family+anchor, different dimension (ambiguous / sibling bug)
+    for a in findings:
+        for b in findings:
+            if a is b:
+                continue
+            if a["class_family"] == b["class_family"] and a["anchor"] == b["anchor"] \
+                    and a["authz_dimension"] != b["authz_dimension"]:
+                a["related_rc_ids"].append(b["rc_id"])
+    for f in findings:
+        f["explanation"] = (
+            f"{len(f['members'])} carte(s) confirmée(s) manifestant la même cause racine : "
+            f"{f['class_family']} sur {f['endpoint_template']}"
+            + (f" (dimension {f['authz_dimension']})" if f["authz_dimension"] != "n/a" else "")
+            + ". Fusionnées car même famille + même endpoint ancre + même dimension ; "
+            "aucune fusion sur URL/classe/ressource seule."
+            + (f" Reliée à {f['related_rc_ids']} (même endpoint, dimension différente)."
+               if f["related_rc_ids"] else "")
+        )
+        f["requires_reset"] = f["class_family"] in _STATEFUL_FAMILIES
+    return findings
+
+
+# ---------------------------------------------------------------- redaction ---
+_SECRET_HDRS = {"authorization", "cookie", "set-cookie", "x-api-key", "proxy-authorization"}
+_EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+_JWT = re.compile(r"\beyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\b")
+_HASHY = re.compile(r"\b[0-9a-fA-F]{32,}\b")
+
+
+def _id_label(headers, id_by_auth):
+    for k, val in (headers or {}).items():
+        if k.lower() == "authorization":
+            return id_by_auth.get(val, "id")
+    return "unauth"
+
+
+def redact_headers(headers, id_by_auth):
+    out = {}
+    for k, v in (headers or {}).items():
+        if k.lower() in _SECRET_HDRS:
+            out[k] = f"<redacted:{_id_label(headers, id_by_auth)}>" if k.lower() == "authorization" \
+                else "<redacted>"
+        else:
+            out[k] = v
+    return out
+
+
+def redact_body(text):
+    if text is None:
+        return None
+    s = text if isinstance(text, str) else str(text)
+    s = _JWT.sub("<redacted-jwt>", s)
+    s = _EMAIL.sub("<redacted-email>", s)
+    s = _HASHY.sub("<redacted-hash>", s)
+    return s
+
+
+# ---------------------------------------------------------------- replay/PoC --
+# ---------------------------------------------------------------- lab reset ---
+import ipaddress  # noqa: E402
+
+GRANT = {200, 201, 202, 204}
+
+
+def is_lab_host(url):
+    """True only for loopback / RFC-1918 private hosts — an explicitly-local lab. Any
+    other host is treated as a REAL target and never auto-reset (objective 7)."""
+    host = (urlparse(url).hostname or "") if "://" in (url or "") else ""
+    if host in ("localhost", "::1"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_loopback or ip.is_private
+    except ValueError:
+        return False
+
+
+def _all_plan_urls(card):
+    pl = _plan(card)
+    urls = []
+    for t in (pl.get("targets") or []):
+        if t.get("url"):
+            urls.append(t["url"])
+    for k in ("sink", "url"):
+        if pl.get(k):
+            urls.append(pl[k])
+    for sub in ("capability", "control", "action", "read"):
+        v = pl.get(sub)
+        if isinstance(v, dict) and v.get("url"):
+            urls.append(v["url"])
+    for step in (pl.get("drive") or []):
+        if step.get("url"):
+            urls.append(step["url"])
+    urls += [u for u in (pl.get("fact_sources") or []) if u]
+    return urls
+
+
+def targets_all_lab(card):
+    urls = _all_plan_urls(card)
+    return bool(urls) and all(is_lab_host(u) for u in urls)
+
+
+class LabReset:
+    """Explicit, operator-configured reset — the ONLY way a reset is ever performed.
+    Built from a callable (tests), an HTTP URL, or a shell command. `reset(card)` is a
+    no-op refusal unless every target URL is a lab host (objective 1 & 7)."""
+
+    def __init__(self, reset_fn=None, reset_url=None, reset_method="POST", reset_cmd=None):
+        self.reset_fn = reset_fn
+        self.reset_url = reset_url
+        self.reset_method = reset_method
+        self.reset_cmd = reset_cmd
+
+    def reset(self, card):
+        if not targets_all_lab(card):
+            return False, "refused-nonlab"          # never touch a real target
+        try:
+            if self.reset_fn is not None:
+                self.reset_fn()
+            elif self.reset_url is not None:
+                import urllib.request  # noqa: PLC0415
+                req = urllib.request.Request(self.reset_url, method=self.reset_method,
+                                             data=b"" if self.reset_method != "GET" else None)
+                urllib.request.urlopen(req, timeout=8).read()
+            elif self.reset_cmd is not None:
+                import subprocess  # noqa: PLC0415
+                r = subprocess.run(self.reset_cmd, shell=True, capture_output=True, timeout=30)
+                if r.returncode != 0:
+                    return False, f"reset-cmd-failed(rc={r.returncode})"
+            else:
+                return False, "no-reset-configured"
+        except Exception as e:  # reset failed -> refuse the replay (objective 4)
+            return False, f"reset-failed:{type(e).__name__}"
+        return True, "ok"
+
+
+# --------------------------------------------- stateful state verification ----
+def _primary_probe(card):
+    """(url, identity_name) to GET for the starting / final state of a stateful finding."""
+    pl = _plan(card)
+    cls = card.get("class")
+    if cls == "conditional-lock":
+        return pl.get("url"), pl.get("as")
+    if cls == "accumulation":
+        rd = pl.get("read")
+        url = rd.get("url") if isinstance(rd, dict) else rd
+        return url, pl.get("as")
+    if cls == "residual-access":
+        fs = pl.get("fact_sources") or []
+        cap = pl.get("capability") or {}
+        return (fs[0] if fs else cap.get("url")), (pl.get("principal") or pl.get("actor"))
+    return None, None
+
+
+def _scalar(body, field):
+    from review import _direct_scalars, _primary, _parse_json  # reuse engine parsing
+    return _direct_scalars(_primary(_parse_json(body) or {})).get(field)
+
+
+def _initial_state_ok(card, fetch, scope):
+    """Read-only check that the starting state matches the finding's preconditions."""
+    url, who = _primary_probe(card)
+    if not url:
+        return True, "no primary resource to verify"
+    hdr = next((i.get("headers", {}) for i in _plan(card).get("identities", [])
+                if i.get("name") == who), {})
+    status, _h, body = fetch("GET", url, hdr, None)
+    if status not in GRANT:
+        return False, f"initial read {url} -> {status} (precondition unmet)"
+    pl, cls = _plan(card), card.get("class")
+    if cls == "conditional-lock":
+        cur = _scalar(body, pl.get("status_field"))
+        if str(cur) == str(pl.get("terminal")):
+            return False, f"already in terminal state {cur!r} (expected un-locked)"
+        return True, f"{pl.get('status_field')}={cur!r} (not terminal)"
+    if cls == "accumulation":
+        val = _scalar(body, pl.get("field"))
+        floor = pl.get("floor", 0)
+        if not (isinstance(val, (int, float)) and not isinstance(val, bool) and val >= floor):
+            return False, f"{pl.get('field')}={val!r} not >= floor {floor!r}"
+        return True, f"{pl.get('field')}={val!r} >= floor {floor!r}"
+    return True, "resource readable"
+
+
+def _final_snapshot(card, fetch, scope):
+    url, who = _primary_probe(card)
+    if not url:
+        return None
+    hdr = next((i.get("headers", {}) for i in _plan(card).get("identities", [])
+                if i.get("name") == who), {})
+    status, _h, body = fetch("GET", url, hdr, None)
+    return {"url": url, "status": status, "excerpt": redact_body((body or "")[:400])}
+
+
+class _Recorder:
+    """Wraps a fetch(method,url,headers,body)->(status,headers,body) and logs every
+    exchange so a confirmed card's replay yields a replayable transcript."""
+
+    def __init__(self, base):
+        self.base = base
+        self.log = []
+
+    def __call__(self, method, url, headers, body=None):
+        status, rheaders, rbody = self.base(method, url, headers, body)
+        self.log.append({
+            "method": method, "url": url, "req_headers": dict(headers or {}),
+            "req_body": body, "status": status,
+            "resp_excerpt": (rbody or "")[:400] if isinstance(rbody, str) else str(rbody)[:400],
+        })
+        return status, rheaders, rbody
+
+
+def _id_by_auth(card):
+    out = {}
+    for ident in _plan(card).get("identities", []):
+        auth = (ident.get("headers") or {}).get("Authorization")
+        if auth:
+            out[auth] = ident.get("name", "id")
+    return out
+
+
+def build_poc(finding, card, log, verdict):
+    """Assemble an autonomous, redacted PoC from a replay transcript."""
+    id_by_auth = _id_by_auth(card)
+    idents = [{"name": i.get("name"),
+               "token": "<redacted>" if (i.get("headers") or {}).get("Authorization") else None}
+              for i in _plan(card).get("identities", [])]
+    steps = []
+    for ex in log:
+        steps.append({
+            "method": ex["method"], "url": ex["url"],
+            "req_headers": redact_headers(ex["req_headers"], id_by_auth),
+            "req_body": redact_body(ex["req_body"]) if ex["req_body"] is not None else None,
+            "status": ex["status"],
+            "resp_excerpt": redact_body(ex["resp_excerpt"]),
+            "as": _id_label(ex["req_headers"], id_by_auth),
+        })
+    return {
+        "rc_id": finding["rc_id"],
+        "endpoint": finding["endpoint_template"],
+        "preconditions": card.get("preconditions", []),
+        "identities_needed": idents,
+        "steps": steps,
+        "impact": ("Lecture/action inter-identité démontrée"
+                   + (" ; champ sensible exposé" if verdict.get("impact_demonstrated") else
+                      " ; pas de champ sensible observé")),
+        "reproduction": f"cbh consolidate --replay (carte représentative {finding['representative']})",
+        "requires_reset": finding.get("requires_reset", False),
+        "verdict_checks": verdict.get("checks", []),
+    }
+
+
+def _curl(step):
+    parts = [f"curl -X {step['method']} '{step['url']}'"]
+    for k, v in step["req_headers"].items():
+        parts.append(f"-H '{k}: {v}'")
+    if step.get("req_body") is not None:
+        parts.append(f"--data '{step['req_body']}'")
+    return " ".join(parts) + f"   # -> {step['status']}"
+
+
+def render_poc_markdown(finding, poc):
+    L = [f"## {finding['rc_id']} — {finding['endpoint_template']}", ""]
+    L.append(f"**Cause racine** : {finding['class_family']}"
+             + (f" / dimension {finding['authz_dimension']}" if finding["authz_dimension"] != "n/a" else ""))
+    L.append("")
+    L.append(finding["explanation"])
+    L.append("")
+    if poc["requires_reset"]:
+        L.append("> ⚠ **État initial requis** : réappliquer l'état de départ (relancer le lab / "
+                 "`reset_state()`, ou rétablir l'état documenté) avant de rejouer.")
+        L.append("")
+    if poc["identities_needed"]:
+        L.append("### Identités nécessaires")
+        for i in poc["identities_needed"]:
+            L.append(f"- `{i['name']}` (jeton {i['token'] or 'aucun'})")
+        L.append("")
+    if poc["preconditions"]:
+        L.append("### Préconditions")
+        for p in poc["preconditions"]:
+            L.append(f"- {p}")
+        L.append("")
+    L.append("### Requêtes (rejouables, secrets expurgés)")
+    L.append("```bash")
+    for s in poc["steps"]:
+        L.append(f"# en tant que {s['as']}")
+        L.append(_curl(s))
+    L.append("```")
+    L.append("")
+    L.append("### Réponses observées")
+    for s in poc["steps"]:
+        L.append(f"- `{s['method']} {s['url']}` → **{s['status']}** : `{(s['resp_excerpt'] or '')[:160]}`")
+    L.append("")
+    L.append(f"### Impact\n{poc['impact']}")
+    L.append("")
+    L.append("### Reproduction")
+    L.append(poc["reproduction"])
+    return "\n".join(L)
+
+
+def replay_and_capture(finding, cards_by_id, fetch, scope=None, allow_intrusive=False,
+                        reset=None):
+    """Re-run the representative card through a recording fetch. Returns (poc, reproduced).
+
+    Additive stateful orchestration (objectives 1-7): for a stateful finding with a
+    configured LabReset, reset the lab, verify the initial state matches the
+    preconditions, replay, then verify the final state — refusing the replay if the
+    reset fails or the initial state is wrong. Stateless findings and the no-reset path
+    keep itération-1 behaviour exactly. Original evidence/provenance is preserved
+    (objective 8); replay_kind/reason/initial_state/final_state are ADDED."""
+    card = cards_by_id.get(finding["representative"])
+    if not card:
+        return None, False
+    stateful = finding.get("class_family") in _STATEFUL_FAMILIES
+    init_state = None
+
+    if stateful and reset is not None:
+        ok, why = reset.reset(card)
+        if not ok:
+            poc = _skeleton_poc(finding, card, "not-replayable", f"reset:{why}")
+            return poc, False
+        init_ok, detail = _initial_state_ok(card, fetch, scope)
+        init_state = {"ok": init_ok, "detail": detail}
+        if not init_ok:
+            poc = _skeleton_poc(finding, card, "not-replayable", f"precondition:{detail}")
+            poc["initial_state"] = init_state
+            return poc, False
+
+    rec = _Recorder(fetch)
+    verdict = review.review_card(card, rec, scope=scope, allow_intrusive=allow_intrusive)
+    reproduced = verdict.get("verdict") == "confirmed"
+    poc = build_poc(finding, card, rec.log, verdict)
+    poc["reproduced"] = reproduced
+
+    if not stateful:
+        kind = "stateless" if reproduced else "not-replayable"
+    elif reset is None:
+        kind = "stateful-no-reset"
+    else:
+        kind = "stateful-reset-verified" if reproduced else "not-replayable"
+    poc["replay_kind"] = kind
+    poc["reason"] = "" if reproduced or kind == "stateful-no-reset" else "replay-not-reproduced"
+    if init_state is not None:
+        poc["initial_state"] = init_state
+    if stateful and reset is not None:
+        poc["final_state"] = _final_snapshot(card, fetch, scope)
+    return poc, reproduced
+
+
+def _skeleton_poc(finding, card, kind, reason):
+    """A refused/held-back PoC (no transcript): reset or precondition blocked the replay."""
+    return {"rc_id": finding["rc_id"], "endpoint": finding["endpoint_template"],
+            "steps": [], "reproduced": False, "replay_kind": kind, "reason": reason,
+            "requires_reset": finding.get("requires_reset", False)}
+
+
+# ---------------------------------------------------------------- top-level ---
+def consolidate(verdicts, hypotheses, fetch, scope=None, allow_intrusive=False,
+                require_replay=True, reset=None):
+    """Cluster confirmed cards, then (mandatory) replay each representative. A finding
+    is EMITTED only if its PoC reproduces. `reset` (a LabReset) enables verified stateful
+    replay (itération 1.1). Returns (emitted, all_findings, metrics)."""
+    cards_by_id = {c.get("id"): c for c in hypotheses}
+    findings = cluster(verdicts, hypotheses)
+    n_confirmed = sum(1 for v in verdicts if v.get("verdict") == "confirmed")
+    emitted = []
+    for f in findings:
+        if not require_replay:
+            f["replay_kind"] = "dry-run"
+            emitted.append(f)
+            continue
+        poc, reproduced = replay_and_capture(f, cards_by_id, fetch, scope, allow_intrusive, reset)
+        f["reproduced"] = reproduced
+        f["replay_kind"] = (poc or {}).get("replay_kind")
+        f["reason"] = (poc or {}).get("reason", "")
+        if reproduced:
+            f["poc"] = poc
+            f["poc_markdown"] = render_poc_markdown(f, poc)
+            emitted.append(f)
+
+    # --- separate stateless / stateful replay rates (objective: mesure séparée) ---
+    def _rate(kinds_total, kinds_ok):
+        tot = sum(1 for f in findings if (f.get("class_family") in _STATEFUL_FAMILIES) == kinds_total)
+        ok = sum(1 for f in findings if (f.get("class_family") in _STATEFUL_FAMILIES) == kinds_total
+                 and f.get("reproduced"))
+        return tot, ok
+    sl_tot, sl_ok = _rate(False, True)
+    sf_tot, sf_ok = _rate(True, True)
+    par_type = {}
+    for f in findings:
+        k = f.get("replay_kind") or "n/a"
+        par_type[k] = par_type.get(k, 0) + 1
+
+    metrics = {
+        "cartes_initiales": n_confirmed,
+        "causes_racines_consolidees": len(findings),
+        "findings_emis": len(emitted),
+        "findings_non_reproduits": len(findings) - len(emitted) if require_replay else 0,
+        "pct_poc_rejouables": (round(100.0 * len(emitted) / len(findings), 1)
+                               if require_replay and findings else ("n/a" if not require_replay else 100.0)),
+        # --- itération 1.1: rates split by statefulness ---
+        "stateless_total": sl_tot, "stateless_reproduits": sl_ok,
+        "pct_rejouable_stateless": (round(100.0 * sl_ok / sl_tot, 1) if sl_tot else "n/a"),
+        "stateful_total": sf_tot, "stateful_reproduits": sf_ok,
+        "pct_rejouable_stateful": (round(100.0 * sf_ok / sf_tot, 1) if sf_tot else "n/a"),
+        "par_type": par_type,
+    }
+    return emitted, findings, metrics
+
+
+def evaluate(findings, expected_groups):
+    """Score clustering against a ground-truth grouping (tests only, never prod).
+    `expected_groups` is a list of sets of card_ids that SHOULD be one finding.
+    Returns correct / abusive-merge / missed-duplicate counts."""
+    got = [{m["card_id"] for m in f["members"]} for f in findings]
+    expected = [set(g) for g in expected_groups]
+    correct = sum(1 for g in got if g in expected)
+    abusive = 0          # a produced group that mixes cards from >1 expected group
+    for g in got:
+        hits = [e for e in expected if g & e]
+        if len(hits) > 1:
+            abusive += 1
+    missed = 0           # two cards that should be together but landed in different groups
+    for e in expected:
+        placements = [i for i, g in enumerate(got) if g & e]
+        if len(placements) > 1:
+            missed += 1
+    return {"regroupements_corrects": correct, "fusions_abusives": abusive,
+            "doublons_non_detectes": missed}
+
+
+if __name__ == "__main__":  # offline self-test, no network
+    assert templatize("http://h/rest/basket/13") == "/rest/basket/13".replace("13", "{id}")
+    assert templatize("http://h/api/Users/26?x=1") == "/api/Users/{id}"
+    # two basket cards + a correlate on the same sink -> ONE root cause
+    hyp = [
+        {"id": "H1", "class": "horizontal-authz",
+         "compiled": {"bench": "authz", "plan": {"identities": [],
+            "targets": [{"url": "http://h/rest/basket/13", "method": "GET", "owner": "a"}]}}},
+        {"id": "H2", "class": "horizontal-authz",
+         "compiled": {"bench": "authz", "plan": {"identities": [],
+            "targets": [{"url": "http://h/rest/basket/14", "method": "GET", "owner": "a"}]}}},
+        {"id": "H7", "class": "missing-owner-check",
+         "compiled": {"bench": "correlate", "plan": {"identities": [],
+            "sink": "http://h/api/Users/{id}", "owner": "a"}}},
+    ]
+    verd = [{"id": "H1", "verdict": "confirmed", "checks": []},
+            {"id": "H2", "verdict": "confirmed", "checks": []},
+            {"id": "H7", "verdict": "confirmed", "checks": []}]
+    f = cluster(verd, hyp)
+    assert len(f) == 2, [x["endpoint_template"] for x in f]           # basket{13,14} merged; Users separate
+    basket = next(x for x in f if "basket" in x["endpoint_template"])
+    assert {m["card_id"] for m in basket["members"]} == {"H1", "H2"}
+    print("consolidate self-test OK:", [(x["endpoint_template"], len(x["members"])) for x in f])

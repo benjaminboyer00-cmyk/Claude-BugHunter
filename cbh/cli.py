@@ -899,6 +899,15 @@ def render_report(md: dict, platform: str, reporter: str = None) -> str:
     handle = reporter or os.environ.get("CBH_REPORTER")
     user = handle or "(your handle)"
     today = datetime.date.today().isoformat()
+    # Reproduction gate (itération 2): a finding whose live replay was NOT verified
+    # (md["verified"] is explicitly False) gets a NON-submittable banner carrying the
+    # reason. md with no "verified" key (hand-written findings) gets no banner.
+    banner = ""
+    if md.get("verified") is False:
+        why = md.get("reason") or md.get("replay_kind") or "reproduction non vérifiée"
+        banner = ("> ⚠ **Reproduction NON vérifiée automatiquement** "
+                  f"(raison : {why}). Brouillon non soumissible en l'état : rejouer et vérifier "
+                  "manuellement avant toute soumission.\n\n")
 
     if platform == "bugcrowd":
         return f"""# {title}
@@ -981,11 +990,52 @@ _Attach the Foundry test file producing the exploit._
 {remediation}
 """
 
+    if platform == "yeswehack":
+        # Structure imposée par le skill ywh:write (7 sections ordonnées). Le corps
+        # ne contient que des preuves ; CWE/CVSS vont dans les champs du formulaire.
+        discovery = md.get("discovery") or "(fill in — testing narrative)"
+        poc = md.get("poc") or "(fill in — raw request/response or curl)"
+        exploitation = md.get("exploitation") or steps
+        cvss = md.get("cvss") or "AV:N/AC:L/PR:N/UI:N/S:U/C:?/I:?/A:? (fill in)"
+        cvss_j = md.get("cvss_justif") or []
+        prov = md.get("provenance")
+        body = banner + f"""# {title}
+
+**Affected asset:** {asset}
+**Severity / CVSS 3.1 (Base only):** `{cvss}`
+**Reporter:** {user}
+**Date:** {today}
+
+## Description
+{summary}
+
+## Vulnerability discovery
+{discovery}
+
+## Proof of Concept (PoC)
+{poc}
+
+## Exploitation
+{exploitation}
+
+## Impact
+{impact}
+"""
+        rem = md.get("remediation")
+        if rem:
+            body += f"\n## Remediation\n{rem}\n"
+        if cvss_j:
+            body += "\n---\n**CVSS — justification par métrique (à valider) :**\n" \
+                    + "".join(f"- {j}\n" for j in cvss_j)
+        if prov:
+            body += f"\n_Provenance (regroupement cause racine) : {prov}._\n"
+        return body
+
     if platform == "intigriti":
-        return common + "\n## CVSS 3.1 vector\n`AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N` (fill in)\n"
+        return banner + common + "\n## CVSS 3.1 vector\n`AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N` (fill in)\n"
 
     # Default: H1
-    return common
+    return banner + common
 
 
 def cmd_report(args: argparse.Namespace) -> int:
@@ -994,7 +1044,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         say(color(f"  finding not found: {finding_path}", "red"))
         return 2
     md = parse_finding_metadata(finding_path.read_text(encoding="utf-8"))
-    platform = "h1" if args.platform == "hackerone" else args.platform
+    platform = {"hackerone": "h1", "ywh": "yeswehack"}.get(args.platform, args.platform)
     draft = render_report(md, platform, reporter=getattr(args, "reporter", None))
     if args.out:
         out_path = Path(args.out).resolve()
@@ -1651,6 +1701,102 @@ def cmd_review(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_consolidate_engine():
+    """engine/consolidate.py (+ review) — clone mode only. Returns the module or None."""
+    engine_dir = REPO_ROOT / "engine"
+    if not (engine_dir / "consolidate.py").is_file():
+        return None
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+    import consolidate as consolidate_engine  # noqa: PLC0415
+    return consolidate_engine
+
+
+def cmd_consolidate(args: argparse.Namespace) -> int:
+    """Group confirmed verdicts by root cause and emit a reproduced, redacted HTTP PoC
+    per finding. Live replay is MANDATORY: a finding is emitted only if it reproduces."""
+    con = _load_consolidate_engine()
+    _rev, scope_mod = _load_review_engine()
+    if con is None or _rev is None:
+        print("[error] cbh consolidate needs a full repo clone (engine/ not found)", file=sys.stderr)
+        return 1
+    try:
+        verdicts = json.loads(Path(args.verdicts).read_text(encoding="utf-8"))
+        hyp_data = json.loads(Path(args.hypotheses).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        print(f"[error] cannot read inputs: {e}", file=sys.stderr)
+        return 1
+    hypotheses = hyp_data if isinstance(hyp_data, list) else hyp_data.get("hypotheses") or hyp_data.get("cards") or []
+
+    scope_obj = None
+    scope_md = args.scope or next((c.get("compiled", {}).get("plan", {}).get("scope_md")
+                                   for c in hypotheses if c.get("compiled")), None)
+    if scope_md and scope_mod is not None:
+        try:
+            scope_obj = scope_mod._scope_from_md(scope_md)
+        except FileNotFoundError:
+            print(f"[error] scope.md not found: {scope_md}", file=sys.stderr); return 1
+
+    require_replay = not args.dry_run
+    reset = None
+    if args.lab_reset_url or args.lab_reset_cmd:
+        reset = con.LabReset(reset_url=args.lab_reset_url, reset_method=args.lab_reset_method,
+                             reset_cmd=args.lab_reset_cmd)
+    fetch = _make_workflow_fetch(scope=scope_obj, allow_intrusive=args.allow_intrusive) if require_replay else None
+    emitted, findings, metrics = con.consolidate(
+        verdicts, hypotheses, fetch, scope=scope_obj,
+        allow_intrusive=args.allow_intrusive, require_replay=require_replay, reset=reset)
+
+    section("consolidate — root-cause findings" + ("" if require_replay else " (DRY-RUN, non vérifié)"))
+    for f in findings:
+        mark = "✓reproduced" if f.get("reproduced") else ("—dry" if not require_replay else "✗not-reproduced")
+        say(color(f"[{f['rc_id']}] {f['endpoint_template']}  "
+                  f"({len(f['members'])} carte(s), {mark})", "bold"))
+        say(color(f"    {f['explanation']}", "dim"))
+    say()
+    say(color("metrics", "bold"))
+    for k, v in metrics.items():
+        say(f"  {k:<28}: {v}")
+
+    if args.out:
+        Path(args.out).write_text(json.dumps(emitted if require_replay else findings,
+                                              indent=2, ensure_ascii=False, default=list) + "\n",
+                                  encoding="utf-8")
+        say(f"[consolidate] findings written: {args.out}")
+    if args.poc_dir and require_replay:
+        pdir = Path(args.poc_dir); pdir.mkdir(parents=True, exist_ok=True)
+        for f in emitted:
+            (pdir / f"{f['rc_id']}.md").write_text(f.get("poc_markdown", ""), encoding="utf-8")
+        say(f"[consolidate] {len(emitted)} PoC écrites dans {pdir}/")
+
+    # --- itération 2: pont findings -> drafts H1 / YesWeHack ---
+    if args.emit_reports:
+        try:
+            import report_bridge as rb  # noqa: PLC0415  (engine/ already on sys.path)
+        except ImportError:
+            print("[error] report_bridge introuvable (clone repo incomplet)", file=sys.stderr)
+            return 1
+        platform = {"hackerone": "h1", "ywh": "yeswehack"}.get(args.emit_reports, args.emit_reports)
+        rdir = Path(args.report_dir or "reports"); rdir.mkdir(parents=True, exist_ok=True)
+        reporter = getattr(args, "reporter", None)
+        n_sub = n_stub = 0
+        section(f"consolidate — drafts {platform}")
+        for f in findings:
+            md = rb.build_md(f)
+            draft = render_report(md, platform, reporter=reporter)
+            (rdir / f"{f['rc_id']}.{platform}.md").write_text(draft, encoding="utf-8")
+            if md["verified"]:
+                n_sub += 1
+                say(color(f"  ✓ {f['rc_id']} — soumissible ({f.get('replay_kind')})", "green"))
+            else:
+                n_stub += 1
+                say(color(f"  ⚠ {f['rc_id']} — STUB NON VÉRIFIÉ ({f.get('replay_kind')}: "
+                          f"{md['reason']})", "yellow"))
+        say(f"[consolidate] {n_sub} draft(s) soumissible(s), {n_stub} stub(s) non vérifié(s) "
+            f"dans {rdir}/ (plateforme {platform})")
+    return 0
+
+
 def _load_hypothesis_engine():
     """engine/hypothesis.py — clone mode only. Returns the module or None."""
     engine_dir = REPO_ROOT / "engine"
@@ -2138,8 +2284,9 @@ def main() -> int:
     p_report = sub.add_parser("report", help="emit a report draft")
     p_report.add_argument("finding", help="path to finding markdown file")
     p_report.add_argument("--platform", default="h1",
-                          choices=["h1", "hackerone", "bugcrowd", "intigriti", "immunefi"],
-                          help="target platform ('hackerone' is an alias of 'h1')")
+                          choices=["h1", "hackerone", "bugcrowd", "intigriti", "immunefi",
+                                   "yeswehack", "ywh"],
+                          help="target platform ('hackerone' aliases 'h1', 'ywh' aliases 'yeswehack')")
     p_report.add_argument("--reporter", default=None,
                           help="your platform handle for the Reporter line "
                                "(or set CBH_REPORTER); omitted -> placeholder")
@@ -2304,6 +2451,38 @@ def main() -> int:
     p_rev.add_argument("--allow-intrusive", action="store_true",
                        help="permit the mutating probe required to confirm a business invariant")
     p_rev.set_defaults(func=cmd_review)
+
+    p_con = sub.add_parser(
+        "consolidate", help="group confirmed verdicts by root cause + emit a reproduced HTTP PoC",
+        description=("Read verdicts.json + hypotheses.json, cluster CONFIRMED cards by root "
+                     "cause (family + endpoint anchor + authz dimension — never on URL/class/"
+                     "resource alone), preserve every member's evidence, and emit one finding "
+                     "per cause. Live replay is MANDATORY (a finding is emitted only if its "
+                     "representative reproduces); the captured transcript becomes a redacted, "
+                     "replayable PoC. Deterministic, no LLM."))
+    p_con.add_argument("--verdicts", required=True, help="verdicts JSON (from `cbh review -o`)")
+    p_con.add_argument("--hypotheses", required=True, help="hypothesis cards JSON (from `cbh hypothesis -o`)")
+    p_con.add_argument("--scope", help="scope.md to gate replay probes (else taken from the cards)")
+    p_con.add_argument("-o", "--out", help="write the consolidated findings JSON")
+    p_con.add_argument("--poc-dir", help="directory to write one Markdown PoC per finding")
+    p_con.add_argument("--allow-intrusive", action="store_true",
+                       help="permit the mutating replay needed to reproduce stateful findings")
+    p_con.add_argument("--dry-run", action="store_true",
+                       help="cluster only, no live replay (findings marked unverified; pct n/a)")
+    p_con.add_argument("--lab-reset-url",
+                       help="LAB-ONLY: URL to call to reset state before each stateful replay "
+                            "(refused unless every target host is loopback/private)")
+    p_con.add_argument("--lab-reset-method", default="POST", help="HTTP method for --lab-reset-url")
+    p_con.add_argument("--lab-reset-cmd",
+                       help="LAB-ONLY: shell command to reset state before each stateful replay "
+                            "(refused unless every target host is loopback/private)")
+    p_con.add_argument("--emit-reports", choices=["h1", "hackerone", "yeswehack", "ywh"],
+                       help="also emit a report draft per finding (reproduced -> submissible, "
+                            "else a NON-VERIFIED stub carrying the reason)")
+    p_con.add_argument("--report-dir", help="directory for --emit-reports drafts (default: reports/)")
+    p_con.add_argument("--reporter", default=None,
+                       help="your platform handle for the Reporter line (or set CBH_REPORTER)")
+    p_con.set_defaults(func=cmd_consolidate)
 
     args = parser.parse_args()
     return args.func(args)
