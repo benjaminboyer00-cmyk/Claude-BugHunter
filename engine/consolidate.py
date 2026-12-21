@@ -219,10 +219,30 @@ def cluster(verdicts, hypotheses):
 
 
 # ---------------------------------------------------------------- redaction ---
-_SECRET_HDRS = {"authorization", "cookie", "set-cookie", "x-api-key", "proxy-authorization"}
+_SECRET_HDRS = {"authorization", "proxy-authorization", "cookie", "set-cookie",
+                "x-api-key", "x-api-secret", "x-auth-token", "x-authorization",
+                "x-access-token", "x-session-token", "x-csrf-token", "x-xsrf-token",
+                "x-amz-security-token", "authentication"}
+# field / parameter names whose VALUE is a secret, wherever it appears (JSON, form, URL query)
+_SECRET_FIELDS = (r"password|passwd|pwd|secret|client_secret|access[_-]?token|refresh[_-]?token|"
+                  r"id[_-]?token|session[_-]?token|sessiontoken|sessionid|session|csrf[_-]?token|"
+                  r"csrftoken|csrf|xsrf|api[_-]?key|apikey|apisecret|private[_-]?key|otp|mfa|"
+                  r"signature|authorization|auth|token")
 _EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 _JWT = re.compile(r"\beyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\b")
 _HASHY = re.compile(r"\b[0-9a-fA-F]{32,}\b")
+# "field": "value"  (JSON string value for a sensitive field)
+_JSON_SECRET = re.compile(r'("(?:' + _SECRET_FIELDS + r')"\s*:\s*")([^"]*)(")', re.I)
+# field=value  (URL query or form-encoded). 'code' (OAuth authorization code) is treated as
+# secret ONLY as a query/form param, not as a JSON field (where it is usually a benign status).
+_PARAM_SECRET = re.compile(r'(?i)(\b(?:' + _SECRET_FIELDS + r'|code)=)([^&\s"\'<>]+)')
+
+
+def redact_url(url):
+    """Mask secret-bearing query parameters in a URL, keep the path/structure."""
+    if not url:
+        return url
+    return _PARAM_SECRET.sub(r"\1<redacted-param>", url)
 
 
 def _id_label(headers, id_by_auth):
@@ -247,6 +267,8 @@ def redact_body(text):
     if text is None:
         return None
     s = text if isinstance(text, str) else str(text)
+    s = _JSON_SECRET.sub(r"\1<redacted-secret>\3", s)   # sensitive JSON field values
+    s = _PARAM_SECRET.sub(r"\1<redacted-param>", s)      # query/form secret params
     s = _JWT.sub("<redacted-jwt>", s)
     s = _EMAIL.sub("<redacted-email>", s)
     s = _HASHY.sub("<redacted-hash>", s)
@@ -454,7 +476,8 @@ def _id_by_auth(card):
 
 
 def build_poc(finding, card, log, verdict):
-    """Assemble an autonomous, redacted PoC from a replay transcript."""
+    """Assemble a redacted replay TRANSCRIPT (not a self-contained script): credentials
+    are shown as identity placeholders and must be re-injected to replay."""
     id_by_auth = _id_by_auth(card)
     idents = [{"name": i.get("name"),
                "token": "<redacted>" if (i.get("headers") or {}).get("Authorization") else None}
@@ -462,7 +485,7 @@ def build_poc(finding, card, log, verdict):
     steps = []
     for ex in log:
         steps.append({
-            "method": ex["method"], "url": ex["url"],
+            "method": ex["method"], "url": redact_url(ex["url"]),
             "req_headers": redact_headers(ex["req_headers"], id_by_auth),
             "req_body": redact_body(ex["req_body"]) if ex["req_body"] is not None else None,
             "status": ex["status"],
