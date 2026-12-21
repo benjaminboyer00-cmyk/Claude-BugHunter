@@ -347,3 +347,36 @@ def test_fixB_public_reset_url_refused_even_when_targets_are_lab():
                                              allow_intrusive=True, reset=reset)
     assert findings[0]["replay_kind"] == "not-replayable"
     assert findings[0]["reason"] == "reset:reset-url-nonlab"
+
+
+# ==============================================================================
+# Item 1 — stateful postcondition verified on the final state
+# ==============================================================================
+def test_postcondition_accumulation_verified_on_success():
+    lab = _StatefulLab()
+    _, findings, _ = consolidate.consolidate([_v("A1")], [_accum_card()], lab,
+                                             allow_intrusive=True, reset=_reset(lab.reset))
+    poc = findings[0]["poc"]
+    assert poc["postcondition"]["ok"] is True          # final balance < floor persists
+    assert "postcondition-failed" not in (findings[0].get("reason") or "")
+
+
+class _AccumNoPersistLab(_StatefulLab):
+    """Debit has no lasting effect (balance resets to 100 on every read): the single
+    action still 'has effect' transiently so review may confirm, but the final state
+    does NOT show the violation -> postcondition must fail."""
+    def __call__(self, method, url, headers, body=None):
+        p = url[len(self.base):] if url.startswith(self.base) else url
+        if p == "/wallets/40" and method == "GET":
+            return 200, {}, _json.dumps({"data": {"id": 40, "balance": 100}})
+        return super().__call__(method, url, headers, body)
+
+
+def test_postcondition_flags_when_violation_does_not_persist():
+    lab = _AccumNoPersistLab()
+    _, findings, _ = consolidate.consolidate([_v("A1")], [_accum_card()], lab,
+                                             allow_intrusive=True, reset=_reset(lab.reset))
+    poc = findings[0].get("poc")
+    if poc is not None:   # emitted only if review confirmed the transient effect
+        assert poc["postcondition"]["ok"] is False
+        assert "postcondition-failed" in findings[0]["reason"]

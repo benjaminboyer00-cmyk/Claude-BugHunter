@@ -448,6 +448,46 @@ def _final_snapshot(card, fetch, scope):
     return {"url": url, "status": status, "excerpt": redact_body((body or "")[:400])}
 
 
+def _cmp(val, op, ref):
+    import operator  # noqa: PLC0415
+    ops = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge,
+           "==": operator.eq, "!=": operator.ne}
+    try:
+        return bool(ops.get(op, operator.eq)(val, ref))
+    except TypeError:
+        return False
+
+
+def _postcondition_ok(card, fetch, scope):
+    """After a stateful replay, verify the final state ACTUALLY exhibits the expected
+    post-exploit violation — not merely capture it. A card may declare
+    plan['postcondition'] = {field, op (<,<=,>,>=,==,!=), value}; otherwise a per-family
+    default is used. Returns (ok, detail), or (None, reason) when none can be evaluated."""
+    url, who = _primary_probe(card)
+    if not url:
+        return None, "no primary resource to verify"
+    hdr = next((i.get("headers", {}) for i in _plan(card).get("identities", [])
+                if i.get("name") == who), {})
+    status, _h, body = fetch("GET", url, hdr, None)
+    pl, cls = _plan(card), card.get("class")
+    decl = pl.get("postcondition")
+    if isinstance(decl, dict) and decl.get("field"):
+        val = _scalar(body, decl["field"])
+        ok = _cmp(val, decl.get("op", "=="), decl.get("value"))
+        return ok, f"{decl['field']}={val!r} {decl.get('op', '==')} {decl.get('value')!r} -> {ok}"
+    if cls == "accumulation":
+        val, floor = _scalar(body, pl.get("field")), pl.get("floor", 0)
+        ok = isinstance(val, (int, float)) and not isinstance(val, bool) and val < floor
+        return ok, f"final {pl.get('field')}={val!r} < floor {floor!r} -> {ok}"
+    if cls == "conditional-lock":
+        cur = _scalar(body, pl.get("status_field"))
+        ok = str(cur) == str(pl.get("terminal"))
+        return ok, f"final {pl.get('status_field')}={cur!r} == terminal {pl.get('terminal')!r} -> {ok}"
+    if cls == "residual-access":
+        return (status in GRANT), f"capability still reachable: {url} -> {status}"
+    return None, "no postcondition defined for this family"
+
+
 class _Recorder:
     """Wraps a fetch(method,url,headers,body)->(status,headers,body) and logs every
     exchange so a confirmed card's replay yields a replayable transcript."""
@@ -548,6 +588,12 @@ def render_poc_markdown(finding, poc):
     for s in poc["steps"]:
         L.append(f"- `{s['method']} {s['url']}` → **{s['status']}** : `{(s['resp_excerpt'] or '')[:160]}`")
     L.append("")
+    pc = poc.get("postcondition")
+    if isinstance(pc, dict) and pc.get("ok") is not None:
+        mark = "✓ vérifiée" if pc.get("ok") else "✗ NON vérifiée"
+        L.append(f"### Postcondition finale ({mark})")
+        L.append(pc.get("detail", ""))
+        L.append("")
     L.append(f"### Impact\n{poc['impact']}")
     L.append("")
     L.append("### Reproduction")
@@ -601,6 +647,11 @@ def replay_and_capture(finding, cards_by_id, fetch, scope=None, allow_intrusive=
         poc["initial_state"] = init_state
     if stateful and reset is not None:
         poc["final_state"] = _final_snapshot(card, fetch, scope)
+        if reproduced:
+            pc_ok, pc_detail = _postcondition_ok(card, rec, scope)
+            poc["postcondition"] = {"ok": pc_ok, "detail": pc_detail}
+            if pc_ok is False:   # final state does NOT show the violation persisting
+                poc["reason"] = (poc["reason"] + "; " if poc["reason"] else "") + "postcondition-failed"
     return poc, reproduced
 
 
