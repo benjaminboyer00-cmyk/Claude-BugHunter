@@ -254,6 +254,7 @@ hunt-websocket       hunt-grpc            hunt-laravel
 hunt-springboot      hunt-k8s             hunt-cicd
 hunt-source-leak     hunt-tls-network
 hunt-jwt-crypto      hunt-forgot-password hunt-captcha-bypass
+hunt-crypto
 hunt-shadow-api      hunt-spa-api         hunt-fintech-graphql
 hunt-clickjacking    hunt-html-injection
 hunt-rag-vector      hunt-exceptional-conditions

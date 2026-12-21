@@ -66,7 +66,7 @@ jobs:
           test -s "$scratch/.mock/demo-local/arsenal.md"
           test -s "$scratch/.mock/demo-local/report.md"
           python scripts/cbh.py --help
-      - name: Discover runtime regression tests
+      - name: Discover runtime regression tests (unittest)
         env:
           PYTHONPATH: ".:engine"
         run: |
@@ -75,3 +75,16 @@ jobs:
               python -m unittest discover -s "$directory"
             fi
           done
+      - name: Install pytest (CI only — NOT a runtime dependency)
+        run: python -m pip install --quiet "pytest>=7,<9"
+      - name: Run full test suite via pytest (collects plain def test_* functions too)
+        env:
+          PYTHONPATH: ".:engine"
+        # unittest discover silently skips module-level `def test_*` functions; pytest
+        # collects both styles. This is the gate that actually exercises every test.
+        run: |
+          dirs="engine tests"
+          for d in benchlab benchlab2 benchlab3; do
+            [ -d "$d" ] && dirs="$dirs $d"
+          done
+          python -m pytest -q $dirs
