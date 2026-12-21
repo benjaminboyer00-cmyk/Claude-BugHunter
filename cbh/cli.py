@@ -1091,40 +1091,6 @@ def _load_memory():
     return memory_mod
 
 
-def cmd_correlate(args: argparse.Namespace) -> int:
-    mem = _load_memory()
-    if mem is None:
-        say(color("  correlate needs engine/memory.py (clone mode only)", "red"))
-        return 2
-    if args.dir:
-        os.environ["BUGHUNTER_MEMORY_DIR"] = args.dir
-    if args.tokens in (None, "-"):
-        raw = sys.stdin.read()
-    else:
-        p = Path(args.tokens)
-        if not p.exists():
-            say(color(f"  tokens file not found: {p}", "red"))
-            return 2
-        raw = p.read_text(encoding="utf-8")
-    observed = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-    findings = mem.correlate_callbacks(observed)
-    section("correlate — blind-XSS OOB callbacks")
-    if not findings:
-        pend = mem.pending_plants()
-        say(f"  No new callbacks matched. {len(pend)} plant(s) still outstanding.")
-        return 0
-    for f in findings:
-        say(f"  {color('CALLBACK', 'green')} {f['vuln_class']} @ {f['url']} "
-            f"(canary {f['canary']}, sink {f['param'] or '-'}, engagement {f['engagement']})")
-        if args.record:
-            mem.record_finding(f["engagement"], f["host"], [], f,
-                               {"severity": f["severity"], "reason": f["evidence"]})
-    say()
-    say(f"  {len(findings)} new finding(s)"
-        + (" recorded to the ledger." if args.record else " (use --record to file them)."))
-    return 0
-
-
 # ============================================================
 # surface — consume a recon manifest, print the ranked surface
 # ============================================================
