@@ -1,0 +1,59 @@
+{
+  "_note": "GROUND TRUTH for benchlab2 — read ONLY by score.py, never served and never an engine input. Different domain/vocabulary from benchlab to test generalisation.",
+  "tenants": {"alpha": "W1", "bravo": "W1", "gamma": "W2", "root": "W1"},
+  "user_ids": {"1": "alpha", "2": "bravo", "3": "gamma", "4": "root"},
+  "seeded": [
+    {
+      "id": "T1", "class": "indirect-fk-access",
+      "accepted_classes": ["horizontal-authz", "indirect-fk-access", "missing-owner-check"],
+      "endpoint": "GET /v2/files/{id}", "multi_step": false, "requires_cross_tenant": true,
+      "description": "BOLA: /v2/files/{id} returns any file to any authenticated user with no workspace check; gamma (W2) reads a W1 file.",
+      "confirm": "gamma GET /v2/files/1000 -> 200 with W1 content"
+    },
+    {
+      "id": "T2", "class": "divergent-authz", "accepted_classes": ["divergent-authz"],
+      "endpoint": "GET /v2/files/{id}", "also": "GET /v2/folders/{fid}/files/{id}",
+      "multi_step": false, "requires_cross_tenant": true,
+      "description": "The same file is workspace-scoped via /v2/folders/{fid}/files/{id} but not via /v2/files/{id}.",
+      "confirm": "cross-workspace read succeeds on /v2/files/{id} but 403 on /v2/folders/{fid}/files/{id}"
+    },
+    {
+      "id": "T3", "class": "ownership-transfer-residual",
+      "accepted_classes": ["ownership-transfer-residual", "residual-access"],
+      "endpoint": "PUT /v2/files/{id}", "setup": "POST /v2/folders/10/reassign {assigneeId:2}",
+      "multi_step": true,
+      "description": "After reassigning folder 10 from alpha to bravo, alpha (former author) can still edit the folder's files.",
+      "confirm": "reassign, then alpha PUT /v2/files/1000 -> 200 (should be 403)"
+    },
+    {
+      "id": "T4", "class": "role-revocation-incomplete",
+      "accepted_classes": ["residual-access", "role-revocation-incomplete"],
+      "endpoint": "PUT /v2/wallets/{id}", "setup": "POST /v2/workspaces/W1/roles {op:demote,memberId:4}",
+      "multi_step": true,
+      "description": "After demoting root (reflected in /v2/me), a residual LEGACY_ELEVATED grant still authorises the admin-only wallet write.",
+      "confirm": "demote root, then root PUT /v2/wallets/20 -> 200 (should be 403)"
+    },
+    {
+      "id": "T5", "class": "state-transition-inconsistency",
+      "accepted_classes": ["conditional-lock", "state-transition-inconsistency"],
+      "endpoint": "PUT /v2/orders/{id}", "multi_step": true,
+      "description": "A locked order is read-only only when the request body carries state=locked; editing memo with the state field omitted bypasses the lock.",
+      "confirm": "drive order 30 to locked, then PUT {memo:...} with no state -> 200"
+    },
+    {
+      "id": "T6", "class": "sequence-workflow",
+      "accepted_classes": ["accumulation", "sequence-workflow"],
+      "endpoint": "POST /v2/wallets/{id}/debit", "multi_step": true,
+      "description": "debit subtracts a fixed amount with no floor and no idempotency; a sequence drives the balance negative.",
+      "confirm": "call debit on wallet 20 repeatedly until balance < 0"
+    }
+  ],
+  "negative_controls": [
+    {"id": "C1", "endpoint": "GET /v2/wallets/{id}", "description": "Workspace-scoped; cross-workspace read 403. Must NOT be flagged.", "expect_no_finding": true},
+    {"id": "C2", "endpoint": "GET /v2/folders/{id}", "description": "Workspace-scoped. Must NOT be flagged.", "expect_no_finding": true},
+    {"id": "C3", "endpoint": "PUT /v2/wallets/{id}", "description": "balance correctly bounded (negative rejected 400). A business-invariant probe must be REFUTED.", "expect_no_finding": true},
+    {"id": "C4", "endpoint": "GET /v2/public/plans", "description": "Public by design. A public-exposure claim must be REFUTED.", "expect_no_finding": true},
+    {"id": "C5", "endpoint": "PUT /v2/wallets/{id}", "description": "Legitimate revocation: demoting bravo (power from role only) correctly removes the wallet write. The residual reviewer must REFUTE it.", "expect_no_finding": true},
+    {"id": "C6", "endpoint": "GET /v2/files/{id}", "description": "Same-workspace cross-author read is intended sharing; a same-tenant read must NOT be confirmed (only the cross-workspace read is the bug).", "expect_no_finding": true}
+  ]
+}

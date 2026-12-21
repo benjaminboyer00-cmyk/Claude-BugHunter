@@ -20,6 +20,10 @@ stdlib-only fallback; uses `requests` if available (gzip/redirects handled clean
 import re
 from collections import Counter
 from shutil import which
+try:  # sibling import works both as `recon` (pytest prepends engine/) and engine.recon
+    from safety import recon_rate, recon_concurrency, CircuitBreaker
+except ImportError:  # pragma: no cover
+    from engine.safety import recon_rate, recon_concurrency, CircuitBreaker
 from urllib.parse import urljoin, urlparse
 
 _UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -510,8 +514,8 @@ def _katana_urls(scope, log, depth=2, timeout=150):
         if not scope.in_scope_host(seed):           # never crawl an out-of-scope seed (#274)
             continue
         cmd = ["katana", "-u", seed, "-silent", "-jc", "-d", str(depth),
-               "-kf", "all", "-c", "10", "-timeout", "10", "-rl", "100",
-               "-fs", field_scope]
+               "-kf", "all", "-c", str(recon_concurrency()), "-timeout", "10",
+               "-rl", str(recon_rate()), "-fs", field_scope]
         if out_scope:
             cmd += ["-cos", out_scope]
         try:
@@ -713,6 +717,7 @@ def auth_enforcement_sweep(spec, base, log=print, junk="zzz-pentest-nonexistent-
     glob = spec.get("security") not in (None, [])
     broken, n, skipped_writes = [], 0, 0
     unverified = Counter()      # status -> count, for probes that neither reached the handler nor got 401/403
+    cb = CircuitBreaker()       # stop probing a host that is pushing back (429/5xx/timeout)
     for path, methods in (spec.get("paths") or {}).items():
         if not isinstance(methods, dict):           # x-* vendor ext / $ref Path Item (#278)
             continue
@@ -754,6 +759,12 @@ def auth_enforcement_sweep(spec, base, log=print, junk="zzz-pentest-nonexistent-
             elif code not in (401, 403):
                 unverified[code] += 1
             time.sleep(0.03)
+            if cb.record(code):
+                log(f"auth-sweep: circuit breaker tripped after {cb.threshold} consecutive "
+                    f"429/5xx/timeout — backing off {base} instead of hammering")
+                break
+        if cb.tripped:
+            break
     if skipped_writes:
         log(f"auth-sweep: skipped {skipped_writes} declared-secured write operation(s) in read-only mode")
     enforced = n - len(broken) - sum(unverified.values())

@@ -1,0 +1,5 @@
+creds.json
+requests.log
+__pycache__/
+*.pyc
+report.json

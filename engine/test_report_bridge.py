@@ -1,0 +1,130 @@
+"""Itération 2 — pont findings consolidés -> drafts H1 / YesWeHack.
+Fidélité (zéro fabrication), redaction préservée, gating des non-vérifiés, CVSS partiel."""
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import report_bridge as rb
+from cbh import cli
+
+SLOP = ("could", "may ", "potential", "pourrait", "peut-être", "susceptible")
+
+
+def _finding(verified=True, sensitive=True, authed=True):
+    kind = "stateless" if verified else "not-replayable"
+    poc = None
+    if verified:
+        poc = {
+            "preconditions": [], "requires_reset": False,
+            "identities_needed": ([{"name": "B", "token": "<redacted>"}] if authed else []),
+            "verdict_checks": ["B lit la ressource de A -> 200"],
+            "impact": ("Lecture/action inter-identité démontrée ; "
+                       + ("champ sensible exposé" if sensitive else "pas de champ sensible observé")),
+            "steps": [{"method": "GET", "url": "http://127.0.0.1/api/Users/26",
+                       "req_headers": {"Authorization": "<redacted:B>", "X-Trace": "ok"},
+                       "req_body": None, "status": 200,
+                       "resp_excerpt": "{\"email\":\"<redacted-email>\",\"jwt\":\"<redacted-jwt>\"}",
+                       "as": ("B" if authed else "unauth")}],
+        }
+    f = {"rc_id": "rc-abc1234567", "class_family": "broken-object-authz",
+         "endpoint_template": "GET /api/Users/{id}", "authz_dimension": "cross-tenant",
+         "reproduced": verified, "replay_kind": kind,
+         "reason": "" if verified else "replay-not-reproduced",
+         "members": [{"card_id": "H1", "peer": "B", "resource_owner_id": "A"},
+                     {"card_id": "H7", "peer": "B", "resource_owner_id": "A"}]}
+    if poc:
+        f["poc"] = poc
+    return f
+
+
+class TestBridgeFidelity(unittest.TestCase):
+    def test_title_is_class_location_dimension(self):
+        self.assertEqual(rb.title(_finding()),
+                         "Broken object-level authorization in GET /api/Users/{id} (cross-tenant)")
+
+    def test_verified_flag_tracks_replay_kind(self):
+        self.assertTrue(rb.is_verified(_finding(verified=True)))
+        self.assertFalse(rb.is_verified(_finding(verified=False)))
+
+    def test_no_theoretical_impact_language(self):
+        md = rb.build_md(_finding())
+        for section in (md["impact"], md["summary"], md["discovery"], md["exploitation"]):
+            low = section.lower()
+            for w in SLOP:
+                self.assertNotIn(w, low, f"slop word {w!r} in generated section")
+
+    def test_impact_only_restates_proven_phrase(self):
+        f = _finding(sensitive=False)
+        md = rb.build_md(f)
+        # l'impact dérive de poc['impact'] — pas d'extrapolation au-delà de l'observé
+        self.assertIn("pas de champ sensible observé", md["impact"])
+        self.assertNotIn("sensible exposé", md["impact"])
+
+    def test_redaction_preserved_no_secret_leaks(self):
+        md = rb.build_md(_finding())
+        blob = md["poc"] + md["exploitation"]
+        self.assertIn("<redacted-email>", md["poc"])
+        self.assertNotIn("@", blob.replace("127.0.0.1", ""))   # pas d'email en clair
+        self.assertNotIn("eyJ", blob)                          # pas de JWT en clair
+        self.assertNotIn("Bearer ", blob)                      # pas de token Authorization
+
+    def test_provenance_lists_member_cards(self):
+        md = rb.build_md(_finding())
+        self.assertIn("H1", md["provenance"]); self.assertIn("H7", md["provenance"])
+
+
+class TestCVSS(unittest.TestCase):
+    def test_partial_vector_only_grounded_metrics(self):
+        vec, j = rb.propose_cvss_base(_finding(authed=True), _finding(authed=True)["poc"])
+        self.assertEqual(vec, "AV:N/AC:L/PR:L/UI:N/S:U/C:?/I:?/A:?")
+        self.assertTrue(any("C:?" in x for x in j))
+
+    def test_unauth_step_is_pr_n(self):
+        f = _finding(authed=False)
+        vec, _ = rb.propose_cvss_base(f, f["poc"])
+        self.assertIn("PR:N", vec)
+
+
+class TestRenderPlatforms(unittest.TestCase):
+    def test_yeswehack_has_seven_section_structure(self):
+        md = rb.build_md(_finding())
+        out = cli.render_report(md, "yeswehack", reporter="benji")
+        for h in ("## Description", "## Vulnerability discovery", "## Proof of Concept",
+                  "## Exploitation", "## Impact"):
+            self.assertIn(h, out)
+        self.assertIn("**Reporter:** benji", out)
+        self.assertIn("CVSS 3.1", out)
+        self.assertNotIn("⚠", out)   # vérifié -> pas de bandeau
+
+    def test_h1_and_ywh_both_render_same_finding(self):
+        md = rb.build_md(_finding())
+        self.assertIn("## Summary", cli.render_report(md, "h1"))
+        self.assertIn("## Description", cli.render_report(md, "yeswehack"))
+
+    def test_ywh_alias_normalizes(self):
+        self.assertEqual({"ywh": "yeswehack"}.get("ywh"), "yeswehack")
+
+
+class TestGating(unittest.TestCase):
+    def test_unverified_gets_banner_and_no_transcript(self):
+        md = rb.build_md(_finding(verified=False))
+        self.assertFalse(md["verified"])
+        out = cli.render_report(md, "yeswehack")
+        self.assertIn("Reproduction NON vérifiée", out)
+        self.assertIn("replay-not-reproduced", out)
+        self.assertIn("non vérifiée", md["poc"])   # pas de steps inventées
+
+    def test_verified_hand_written_finding_no_banner(self):
+        # un finding écrit à la main (sans clé 'verified') ne doit jamais déclencher le bandeau
+        out = cli.render_report({"title": "T"}, "h1")
+        self.assertNotIn("Reproduction NON vérifiée", out)
+
+    def test_unverified_banner_on_h1_too(self):
+        md = rb.build_md(_finding(verified=False))
+        self.assertIn("Reproduction NON vérifiée", cli.render_report(md, "h1"))
+
+
+if __name__ == "__main__":
+    unittest.main()

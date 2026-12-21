@@ -19,6 +19,10 @@ from shutil import which
 from tempfile import TemporaryDirectory
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
+try:  # sibling import works both as `osint` and engine.osint
+    from safety import recon_rate, recon_concurrency
+except ImportError:  # pragma: no cover
+    from engine.safety import recon_rate, recon_concurrency
 
 MAX_REDIRECTS = 5
 
@@ -139,7 +143,10 @@ def _run_stdin(cmd, stdin, timeout=240):
 def _pd_httpx():
     """Return the ProjectDiscovery httpx binary (httpx-toolkit) — NEVER the Python `httpx`
     lib that often shadows `httpx` on PATH. None if a real PD binary isn't found."""
-    for cand in ("httpx-toolkit",):
+    # `httpx-toolkit` is the unambiguous PD name; plain `httpx` is accepted ONLY
+    # when the -version banner proves it is ProjectDiscovery's (never the Python
+    # `httpx` lib that shadows the name on PATH). The version check below is the gate.
+    for cand in ("httpx-toolkit", "httpx"):
         if which(cand):
             try:
                 r = subprocess.run([cand, "-version"], capture_output=True, text=True, timeout=10)
@@ -162,7 +169,9 @@ def probe_hosts(hosts, log=print, scope=None):
     pd = _pd_httpx()
     if pd:
         out = _run_stdin([pd, "-silent", "-json", "-sc", "-title", "-td", "-server",
-                          "-timeout", "12", "-no-color"], "\n".join(hosts))
+                          "-timeout", "12", "-no-color",
+                          "-rl", str(recon_rate()), "-t", str(recon_concurrency())],
+                         "\n".join(hosts))
         targets = []
         for line in out.splitlines():
             try:

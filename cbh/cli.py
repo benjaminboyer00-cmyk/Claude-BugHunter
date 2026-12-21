@@ -374,7 +374,7 @@ def cmd_recon(args: argparse.Namespace) -> int:
     say(color("[3/4] HTTP probe", "cyan"))
     from concurrent.futures import ThreadPoolExecutor, as_completed
     live = []
-    with ThreadPoolExecutor(max_workers=10) as ex:
+    with ThreadPoolExecutor(max_workers=_recon_concurrency_default()) as ex:
         futures = {ex.submit(recon_http_probe, h): h for h in resolved}
         for f in as_completed(futures):
             host = futures[f]
@@ -910,6 +910,15 @@ def render_report(md: dict, platform: str, reporter: str = None) -> str:
     handle = reporter or os.environ.get("CBH_REPORTER")
     user = handle or "(your handle)"
     today = datetime.date.today().isoformat()
+    # Reproduction gate (itération 2): a finding whose live replay was NOT verified
+    # (md["verified"] is explicitly False) gets a NON-submittable banner carrying the
+    # reason. md with no "verified" key (hand-written findings) gets no banner.
+    banner = ""
+    if md.get("verified") is False:
+        why = md.get("reason") or md.get("replay_kind") or "reproduction non vérifiée"
+        banner = ("> ⚠ **Reproduction NON vérifiée automatiquement** "
+                  f"(raison : {why}). Brouillon non soumissible en l'état : rejouer et vérifier "
+                  "manuellement avant toute soumission.\n\n")
 
     if platform == "bugcrowd":
         return f"""# {title}
@@ -992,11 +1001,52 @@ _Attach the Foundry test file producing the exploit._
 {remediation}
 """
 
+    if platform == "yeswehack":
+        # Structure imposée par le skill ywh:write (7 sections ordonnées). Le corps
+        # ne contient que des preuves ; CWE/CVSS vont dans les champs du formulaire.
+        discovery = md.get("discovery") or "(fill in — testing narrative)"
+        poc = md.get("poc") or "(fill in — raw request/response or curl)"
+        exploitation = md.get("exploitation") or steps
+        cvss = md.get("cvss") or "AV:N/AC:L/PR:N/UI:N/S:U/C:?/I:?/A:? (fill in)"
+        cvss_j = md.get("cvss_justif") or []
+        prov = md.get("provenance")
+        body = banner + f"""# {title}
+
+**Affected asset:** {asset}
+**Severity / CVSS 3.1 (Base only):** `{cvss}`
+**Reporter:** {user}
+**Date:** {today}
+
+## Description
+{summary}
+
+## Vulnerability discovery
+{discovery}
+
+## Proof of Concept (PoC)
+{poc}
+
+## Exploitation
+{exploitation}
+
+## Impact
+{impact}
+"""
+        rem = md.get("remediation")
+        if rem:
+            body += f"\n## Remediation\n{rem}\n"
+        if cvss_j:
+            body += "\n---\n**CVSS — justification par métrique (à valider) :**\n" \
+                    + "".join(f"- {j}\n" for j in cvss_j)
+        if prov:
+            body += f"\n_Provenance (regroupement cause racine) : {prov}._\n"
+        return body
+
     if platform == "intigriti":
-        return common + "\n## CVSS 3.1 vector\n`AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N` (fill in)\n"
+        return banner + common + "\n## CVSS 3.1 vector\n`AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N` (fill in)\n"
 
     # Default: H1
-    return common
+    return banner + common
 
 
 def cmd_report(args: argparse.Namespace) -> int:
@@ -1005,7 +1055,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         say(color(f"  finding not found: {finding_path}", "red"))
         return 2
     md = parse_finding_metadata(finding_path.read_text(encoding="utf-8"))
-    platform = "h1" if args.platform == "hackerone" else args.platform
+    platform = {"hackerone": "h1", "ywh": "yeswehack"}.get(args.platform, args.platform)
     draft = render_report(md, platform, reporter=getattr(args, "reporter", None))
     if args.out:
         out_path = Path(args.out).resolve()
@@ -1088,6 +1138,926 @@ def _load_diff_engine():
         sys.path.insert(0, str(engine_dir))
     import diff as diff_engine  # noqa: PLC0415 (lazy, clone-mode-only import)
     return diff_engine
+
+
+def _load_scope_engine():
+    """engine/scope.py is a flat script (clone-mode only). Returns the module or None."""
+    engine_dir = REPO_ROOT / "engine"
+    if not (engine_dir / "scope.py").is_file():
+        return None
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+    import scope as scope_engine  # noqa: PLC0415 (lazy, clone-mode-only import)
+    return scope_engine
+
+
+def _recon_concurrency_default() -> int:
+    """Pool size for the recon HTTP probe — single source of truth is
+    engine/safety.py (clone mode); falls back to the same env-clamped constant
+    so `cbh recon` stays throttle-able via CBH_RECON_CONCURRENCY everywhere."""
+    engine_dir = REPO_ROOT / "engine"
+    if (engine_dir / "safety.py").is_file():
+        if str(engine_dir) not in sys.path:
+            sys.path.insert(0, str(engine_dir))
+        try:
+            from safety import recon_concurrency  # noqa: PLC0415
+            return recon_concurrency()
+        except Exception:
+            pass
+    try:
+        return max(1, min(200, int(os.environ.get("CBH_RECON_CONCURRENCY", "10"))))
+    except (ValueError, TypeError):
+        return 10
+
+
+def _literal_host_from_rule(rule: str) -> str | None:
+    """Recover a single seedable hostname from a scope rule, else None.
+    Handles the two exact-host forms `cbh scope import` writes: a bare host and an
+    anchored `re:^host$` regex. Wildcards (`*.x`) and CIDRs (`a/24`) are not single
+    seeds, so they return None."""
+    r = rule.strip()
+    if r.startswith("re:"):
+        r = r[3:].lstrip("^").rstrip("$").replace("\\.", ".").replace("\\-", "-")
+    if "*" in r or "/" in r:
+        return None
+    return r if re.fullmatch(r"[A-Za-z0-9.\-]+", r) else None
+
+
+def cmd_scope_export(args: argparse.Namespace) -> int:
+    """Convert a scope.md into the engagement JSON that engine/engine.py expects."""
+    scope_engine = _load_scope_engine()
+    if scope_engine is None:
+        print("[error] cbh scope export needs a full repo clone (engine/scope.py not found)",
+              file=sys.stderr)
+        return 1
+    try:
+        sc = scope_engine._scope_from_md(args.scope_md)
+    except FileNotFoundError:
+        print(f"[error] scope.md not found: {args.scope_md}", file=sys.stderr)
+        return 1
+    name = args.name
+    if not name:  # prefer the scope.md title ("# Scope — GitLab") over a path-shaped sc.name
+        try:
+            for line in Path(args.scope_md).read_text(encoding="utf-8").splitlines():
+                if line.startswith("# "):
+                    name = line[2:].strip().removeprefix("Scope").lstrip(" —-:").strip() or None
+                    break
+        except OSError:
+            name = None
+    seeds = list(args.seed or [])
+    derived = not seeds
+    if derived:
+        seen = set()
+        for rule in sc.in_scope:
+            host = _literal_host_from_rule(rule)
+            if host and host not in seen:
+                seen.add(host)
+                seeds.append(f"https://{host}")
+    engagement = {
+        "name": name or "engagement",
+        "in_scope": sc.in_scope,
+        "out_of_scope": sc.out_of_scope,
+        "seeds": seeds,
+    }
+    text = json.dumps(engagement, indent=2, ensure_ascii=False)
+    if args.out:
+        Path(args.out).write_text(text + "\n", encoding="utf-8")
+        print(f"[scope] wrote {args.out} — {len(engagement['in_scope'])} in-scope, "
+              f"{len(engagement['out_of_scope'])} out-of-scope, "
+              f"{len(seeds)} seed(s){' (derived)' if derived else ''}", file=sys.stderr)
+        if not seeds:
+            print("[scope] WARNING: no concrete in-scope host to seed (only wildcards/CIDRs) — "
+                  "pass --seed URL before running the engine", file=sys.stderr)
+    else:
+        print(text)
+    return 0
+
+
+def _load_authz_engine():
+    """engine/authz.py + engine/scope.py (clone mode only). Returns (authz, scope) modules or (None, None)."""
+    engine_dir = REPO_ROOT / "engine"
+    if not (engine_dir / "authz.py").is_file():
+        return None, None
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+    import authz as authz_engine  # noqa: PLC0415
+    try:
+        import scope as scope_engine  # noqa: PLC0415
+    except ImportError:
+        scope_engine = None
+    return authz_engine, scope_engine
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow 3xx: a redirect to /login must grade as the 3xx it is, not as
+    the 200 of the login page (which would read as 'access granted')."""
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def _make_authz_fetch(allow_intrusive=False, timeout=8, max_body=200000):
+    """Build a deterministic fetch(method, url, headers) for authz, using urllib.
+    Non-destructive by default: a mutating method is refused (status 0) unless
+    allow_intrusive. Does not follow redirects. Reads at most max_body bytes."""
+    opener = urllib.request.build_opener(_NoRedirect())
+
+    def fetch(method, url, headers):
+        m = (method or "GET").upper()
+        if m not in _AUTHZ_SAFE and not allow_intrusive:
+            return 0, {}, ""   # refused: mutating method, non-destructive default
+        req = urllib.request.Request(url, method=m, headers=dict(headers or {}))
+        try:
+            with opener.open(req, timeout=timeout) as r:
+                return r.status, dict(r.headers), r.read(max_body).decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read(max_body).decode("utf-8", "replace")
+            except Exception:
+                body = ""
+            return e.code, dict(getattr(e, "headers", {}) or {}), body
+        except Exception:
+            return 0, {}, ""
+    return fetch
+
+
+_AUTHZ_SAFE = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def cmd_authz(args: argparse.Namespace) -> int:
+    """Differential authorization test from a plan JSON (identities + targets)."""
+    authz_engine, scope_mod = _load_authz_engine()
+    if authz_engine is None:
+        print("[error] cbh authz needs a full repo clone (engine/authz.py not found)", file=sys.stderr)
+        return 1
+    try:
+        plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        print(f"[error] cannot read plan {args.plan!r}: {e}", file=sys.stderr)
+        return 1
+    identities = plan.get("identities") or []
+    targets = plan.get("targets") or []
+    if not identities or not targets:
+        print("[error] plan needs non-empty 'identities' and 'targets'", file=sys.stderr)
+        return 1
+
+    scope_obj = None
+    scope_md = args.scope or plan.get("scope_md")
+    if scope_md and scope_mod is not None:
+        try:
+            scope_obj = scope_mod._scope_from_md(scope_md)
+        except FileNotFoundError:
+            print(f"[error] scope.md not found: {scope_md}", file=sys.stderr)
+            return 1
+    elif not scope_md:
+        print("[authz] WARNING: no scope.md given — targets are NOT scope-gated. "
+              "Pass --scope for a real engagement.", file=sys.stderr)
+
+    fetch = _make_authz_fetch(allow_intrusive=args.allow_intrusive)
+    matrix = authz_engine.probe_matrix(identities, targets, fetch, scope=scope_obj)
+    rep = authz_engine.report(matrix)
+
+    section("authz — differential authorization")
+    say(f"identities: {', '.join(i['name'] for i in identities)}")
+    say(f"targets: {rep['summary']['targets']} probed, {rep['summary']['skipped']} skipped (out of scope)")
+    say()
+    # access matrix
+    names = [i["name"] for i in identities]
+    say(color("Access matrix (status · granted=✓)", "cyan"))
+    header = "  " + "resource".ljust(46) + "".join(n[:10].ljust(12) for n in names)
+    say(color(header, "dim"))
+    for row in matrix:
+        res = row["target"]["url"]
+        if row.get("skipped"):
+            say("  " + res[:44].ljust(46) + color("SKIPPED (out of scope)", "yellow"))
+            continue
+        cells = ""
+        for n in names:
+            c = row["captures"].get(n, {})
+            mark = "✓" if c.get("granted") else " "
+            cells += f"{c.get('status','?')}{mark}".ljust(12)
+        say("  " + res[:44].ljust(46) + cells)
+    say()
+    anomalies = rep["anomalies"]
+    if not anomalies:
+        say(color("No authorization anomalies (observed access matches the allow-lists).", "green"))
+    else:
+        say(color(f"⚠ {len(anomalies)} authorization anomaly(ies):", "bold"))
+        for a in anomalies:
+            col = "red" if a["severity"] == "high" else "yellow"
+            say(color(f"  [{a['severity'].upper()}] {a['type']}", col)
+                + f" — {a['method']} {a['target']}")
+            say(color(f"      {a['evidence']}  (allowed: {a['allowed'] or 'none'})", "dim"))
+    if args.out:
+        Path(args.out).write_text(json.dumps(rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        say(f"\n[authz] report written: {args.out}")
+    return 0
+
+
+def _load_workflow_engine():
+    """engine/workflow.py (+ scope.py) — clone mode only. Returns (workflow, scope) or (None, None)."""
+    engine_dir = REPO_ROOT / "engine"
+    if not (engine_dir / "workflow.py").is_file():
+        return None, None
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+    import workflow as workflow_engine  # noqa: PLC0415
+    try:
+        import scope as scope_engine  # noqa: PLC0415
+    except ImportError:
+        scope_engine = None
+    return workflow_engine, scope_engine
+
+
+def _make_workflow_fetch(scope=None, allow_intrusive=False, timeout=8, max_body=200000):
+    """fetch(method, url, headers, body) for the workflow engine: JSON body, scope-gated,
+    non-destructive by default (mutating methods refused unless allow_intrusive), no redirects."""
+    opener = urllib.request.build_opener(_NoRedirect())
+
+    def fetch(method, url, headers, body):
+        m = (method or "GET").upper()
+        if scope is not None and not scope.in_scope_host(url):
+            return 0, {}, ""   # out of scope — never sent
+        if m not in _AUTHZ_SAFE and not allow_intrusive:
+            return 0, {}, ""   # refused: mutating method, non-destructive default
+        hdrs = dict(headers or {})
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+        req = urllib.request.Request(url, data=data, method=m, headers=hdrs)
+        try:
+            with opener.open(req, timeout=timeout) as r:
+                return r.status, dict(r.headers), r.read(max_body).decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            try:
+                b = e.read(max_body).decode("utf-8", "replace")
+            except Exception:
+                b = ""
+            return e.code, dict(getattr(e, "headers", {}) or {}), b
+        except Exception:
+            return 0, {}, ""
+    return fetch
+
+
+def cmd_workflow(args: argparse.Namespace) -> int:
+    """Business-logic / state-machine test from a workflow plan JSON."""
+    wf_engine, scope_mod = _load_workflow_engine()
+    if wf_engine is None:
+        print("[error] cbh workflow needs a full repo clone (engine/workflow.py not found)", file=sys.stderr)
+        return 1
+    try:
+        plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        print(f"[error] cannot read plan {args.plan!r}: {e}", file=sys.stderr)
+        return 1
+    steps = plan.get("steps") or []
+    if not steps:
+        print("[error] plan needs a non-empty 'steps' list", file=sys.stderr)
+        return 1
+
+    scope_obj = None
+    scope_md = args.scope or plan.get("scope_md")
+    if scope_md and scope_mod is not None:
+        try:
+            scope_obj = scope_mod._scope_from_md(scope_md)
+        except FileNotFoundError:
+            print(f"[error] scope.md not found: {scope_md}", file=sys.stderr)
+            return 1
+    elif not scope_md:
+        print("[workflow] WARNING: no scope.md given — steps are NOT scope-gated.", file=sys.stderr)
+
+    mutating = any((s.get("method") or "GET").upper() not in _AUTHZ_SAFE for s in steps)
+    if mutating and not args.allow_intrusive:
+        print("[workflow] NOTE: steps use mutating methods but --allow-intrusive is off; "
+              "they will be refused. Pass --allow-intrusive on an authorized lab/scope.", file=sys.stderr)
+
+    fetch = _make_workflow_fetch(scope=scope_obj, allow_intrusive=args.allow_intrusive)
+    rep = wf_engine.analyze(steps, fetch, ctx=plan.get("context"))
+
+    section("workflow — business-logic / state checks")
+    say(color("Happy path", "cyan"))
+    for t in rep["happy"]:
+        mark = color("ok", "green") if t["ok"] else color(str(t["status"]), "yellow")
+        say(f"  {t['name']:<16} {t['status']}  [{mark}]"
+            + (f"  extracted: {list(t['extracted'])}" if t["extracted"] else ""))
+    say()
+    say(f"hypotheses tested: {rep['summary']['hypotheses']}")
+    anomalies = rep["anomalies"]
+    if not anomalies:
+        say(color("No business-logic anomalies (declared controls/preconditions are enforced).", "green"))
+    else:
+        say(color(f"⚠ {len(anomalies)} business-logic anomaly(ies):", "bold"))
+        for a in anomalies:
+            col = "red" if a["severity"] == "high" else "yellow"
+            say(color(f"  [{a['severity'].upper()}] {a['type']} — step '{a['step']}'", col))
+            say(color(f"      {a['evidence']}", "dim"))
+            say(color(f"      hypothesis: {a['hypothesis']}", "dim"))
+    if args.out:
+        Path(args.out).write_text(json.dumps(rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        say(f"\n[workflow] report written: {args.out}")
+    return 0
+
+
+def _load_correlate_engine():
+    """engine/correlate.py (+ scope.py) — clone mode only. Returns (correlate, scope) or (None, None)."""
+    engine_dir = REPO_ROOT / "engine"
+    if not (engine_dir / "correlate.py").is_file():
+        return None, None
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+    import correlate as correlate_engine  # noqa: PLC0415
+    try:
+        import scope as scope_engine  # noqa: PLC0415
+    except ImportError:
+        scope_engine = None
+    return correlate_engine, scope_engine
+
+
+def cmd_correlate(args: argparse.Namespace) -> int:
+    """Cross-endpoint correlation: harvest ids from producer endpoints, feed a sink."""
+    corr, scope_mod = _load_correlate_engine()
+    if corr is None:
+        print("[error] cbh correlate needs a full repo clone (engine/correlate.py not found)", file=sys.stderr)
+        return 1
+    try:
+        plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        print(f"[error] cannot read plan {args.plan!r}: {e}", file=sys.stderr)
+        return 1
+    identities = plan.get("identities") or []
+    sink = plan.get("sink")
+    sources = plan.get("sources") or []
+    if not identities or not sink or not sources:
+        print("[error] plan needs 'identities', 'sources' (producers) and 'sink' (template with {id})",
+              file=sys.stderr)
+        return 1
+
+    scope_obj = None
+    scope_md = args.scope or plan.get("scope_md")
+    if scope_md and scope_mod is not None:
+        try:
+            scope_obj = scope_mod._scope_from_md(scope_md)
+        except FileNotFoundError:
+            print(f"[error] scope.md not found: {scope_md}", file=sys.stderr)
+            return 1
+    elif not scope_md:
+        print("[correlate] WARNING: no scope.md given — endpoints are NOT scope-gated.", file=sys.stderr)
+
+    fetch = _make_authz_fetch(allow_intrusive=args.allow_intrusive)
+    by_name = {i["name"]: i for i in identities}
+
+    section("correlate — cross-endpoint correlation")
+    say(color("Producers (harvest ids)", "cyan"))
+    bodies = []
+    for s in sources:
+        url = s["url"]
+        idy = by_name.get(s.get("as"))
+        headers = (idy or {}).get("headers", {})
+        if scope_obj is not None and not scope_obj.in_scope_host(url):
+            say("  " + color(f"SKIP (out of scope): {url}", "yellow"))
+            continue
+        status, _h, body = fetch((s.get("method") or "GET").upper(), url, headers)
+        bodies.append(body)
+        say(f"  {url}  as {s.get('as','-')} -> {status} ({len(body)}B)")
+
+    rep = corr.correlate(bodies, sink, identities, fetch, scope=scope_obj,
+                         owner=plan.get("owner"), allowed=plan.get("allowed"),
+                         method=plan.get("method", "GET"))
+    say()
+    say(f"harvested ids: {rep['summary']['harvested_ids']} → sink targets: {rep['summary']['sink_targets']}  ({sink})")
+    anomalies = rep["anomalies"]
+    if not anomalies:
+        say(color("No cross-endpoint anomalies (harvested ids are not accessible across identities).", "green"))
+    else:
+        say(color(f"⚠ {len(anomalies)} cross-endpoint anomaly(ies):", "bold"))
+        for a in anomalies:
+            col = "red" if a["severity"] == "high" else "yellow"
+            say(color(f"  [{a['severity'].upper()}] {a['type']}", col) + f" — {a['method']} {a['target']}")
+            say(color(f"      {a['evidence']}  (chained: {a['chained_from']})", "dim"))
+    if args.out:
+        Path(args.out).write_text(json.dumps(rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        say(f"\n[correlate] report written: {args.out}")
+    return 0
+
+
+def _load_appmodel_engine():
+    """engine/appmodel.py (+ scope.py) — clone mode only. Returns (appmodel, scope) or (None, None)."""
+    engine_dir = REPO_ROOT / "engine"
+    if not (engine_dir / "appmodel.py").is_file():
+        return None, None
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+    import appmodel as appmodel_engine  # noqa: PLC0415
+    try:
+        import scope as scope_engine  # noqa: PLC0415
+    except ImportError:
+        scope_engine = None
+    return appmodel_engine, scope_engine
+
+
+_CONF_COLOR = {"observed": "green", "inferred": "cyan", "hypothesis": "yellow"}
+
+
+def _render_appmodel(model, am):
+    """Human view of the model, with every element tagged by confidence tier."""
+    def tag(c):
+        return color(f"[{c}]", _CONF_COLOR.get(c, "reset"))
+
+    say(color("Identities (observed from supplied credentials)", "bold"))
+    if not model["identities"]:
+        say("  (none — no JWT-bearing identity supplied)")
+    for name, idy in model["identities"].items():
+        say(f"  {name}: user_id={idy.get('user_id')} email={idy.get('email')} "
+            f"role={idy.get('role')}  {tag(idy['confidence'])}")
+
+    say(color("\nResources", "bold"))
+    for rname, r in sorted(model["resources"].items()):
+        say(f"  {rname}  methods={r['methods']}  instances={len(r['instances'])}"
+            + (f"  owner_field={r['owner_field']}" if r.get("owner_field") else ""))
+        for inst, ins in list(r["instances"].items())[:6]:
+            owner = ins.get("owner") or {}
+            own = ""
+            if owner.get("identity"):
+                own = f" owner={owner['identity']} {tag(owner['confidence'])}"
+            elif owner.get("value"):
+                own = f" {owner.get('field')}={owner['value']} {tag(owner.get('confidence', am.OBSERVED))}"
+            refs = (" refs=" + ",".join(f"{k}={v}" for k, v in ins["refs"].items())) if ins.get("refs") else ""
+            say(f"    #{inst} seen_by={list(ins['seen_by'])}{own}{refs}")
+
+    say(color("\nTrust boundaries (HYPOTHESES to test — not asserted)", "bold"))
+    for b in model["trust_boundaries"]:
+        say(f"  {tag(b['confidence'])} {b['type']} on '{b['resource']}' via {b['field']}: {b['statement']}")
+    if not model["trust_boundaries"]:
+        say("  (none inferred yet)")
+
+    say(color("\nRelations", "bold"))
+    for e in model["relations"]["produces"][:12]:
+        say(f"  produces {tag(e['confidence'])}: [{e['from']}] --id {e['via_id']}--> [{e['to']}]")
+    for e in model["relations"]["references"][:12]:
+        say(f"  ref {tag(e['confidence'])}: {e['from']} --{e['field']}--> {e['to_resource']}:{e['to_instance']}")
+    for lc in model["relations"]["lifecycle"]:
+        say(f"  lifecycle {tag(lc['confidence'])}: {lc['resource']} = {lc['ops']}")
+
+    if model["state_transitions"]:
+        say(color("\nState transitions (observed)", "bold"))
+        for t in model["state_transitions"][:12]:
+            say(f"  {tag(t['confidence'])} {t['resource']}:{t['instance']} {t['field']}: {t['from']!r} -> {t['to']!r}")
+
+    if model["sensitive_fields"]:
+        say(color("\nSensitive fields (observed)", "bold"))
+        say("  " + ", ".join(sorted(model["sensitive_fields"])))
+
+    say(color("\nUnexplored (queue for the hypothesis engine)", "bold"))
+    for u in model["unexplored"][:20]:
+        where = u.get("endpoint") or u.get("resource") or ""
+        say(color(f"  - {u['what']}: {where}  ({u['why']})", "dim"))
+    if len(model["unexplored"]) > 20:
+        say(color(f"  … +{len(model['unexplored']) - 20} more", "dim"))
+
+
+def cmd_appmodel(args: argparse.Namespace) -> int:
+    """Build and display a progressive, evidence-based model of the application."""
+    am, scope_mod = _load_appmodel_engine()
+    if am is None:
+        print("[error] cbh appmodel needs a full repo clone (engine/appmodel.py not found)", file=sys.stderr)
+        return 1
+    try:
+        plan = json.loads(Path(args.plan).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        print(f"[error] cannot read plan {args.plan!r}: {e}", file=sys.stderr)
+        return 1
+    identities = plan.get("identities") or []
+    seeds = plan.get("seeds") or []
+    if not identities and not plan.get("capture"):
+        print("[error] plan needs 'identities' (with headers) and 'seeds' (urls to probe), "
+              "or a 'capture' file of observations", file=sys.stderr)
+        return 1
+
+    scope_obj = None
+    scope_md = args.scope or plan.get("scope_md")
+    if scope_md and scope_mod is not None:
+        try:
+            scope_obj = scope_mod._scope_from_md(scope_md)
+        except FileNotFoundError:
+            print(f"[error] scope.md not found: {scope_md}", file=sys.stderr)
+            return 1
+    elif not scope_md:
+        print("[appmodel] WARNING: no scope.md — probes are NOT scope-gated.", file=sys.stderr)
+
+    observations = []
+    # 1) pre-captured observations (optional)
+    if plan.get("capture"):
+        try:
+            cap = json.loads(Path(plan["capture"]).read_text(encoding="utf-8"))
+            observations.extend(cap if isinstance(cap, list) else cap.get("observations", []))
+        except (OSError, ValueError) as e:
+            print(f"[error] cannot read capture {plan['capture']!r}: {e}", file=sys.stderr)
+            return 1
+    # 2) recon-discovered endpoints (existence only)
+    if plan.get("recon_urls"):
+        observations.extend(am.recon_observations(plan["recon_urls"]))
+    # 3) live read-only probing per identity
+    if seeds:
+        fetch = _make_authz_fetch(allow_intrusive=False)
+        observations.extend(am.observe(identities, seeds, fetch, scope=scope_obj))
+
+    model = am.build_model(observations, identities=identities)
+
+    section("appmodel — evidence-based application model")
+    say(color(f"observations: {len(model['observations'])}  "
+              f"(probe={sum(1 for o in model['observations'] if o.get('source')=='probe')}, "
+              f"recon={sum(1 for o in model['observations'] if o.get('source')=='recon')}, "
+              f"capture={sum(1 for o in model['observations'] if o.get('source')=='capture')})", "dim"))
+    say()
+    _render_appmodel(model, am)
+
+    if args.out:
+        serializable = {k: v for k, v in model.items() if not k.startswith("_")}
+        Path(args.out).write_text(json.dumps(serializable, indent=2, ensure_ascii=False, default=list) + "\n",
+                                  encoding="utf-8")
+        say(f"\n[appmodel] model written: {args.out}")
+    return 0
+
+
+def _load_review_engine():
+    """engine/review.py (+ scope) — clone mode only. Returns (review, scope) or (None, None)."""
+    engine_dir = REPO_ROOT / "engine"
+    if not (engine_dir / "review.py").is_file():
+        return None, None
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+    import review as review_engine  # noqa: PLC0415
+    try:
+        import scope as scope_engine  # noqa: PLC0415
+    except ImportError:
+        scope_engine = None
+    return review_engine, scope_engine
+
+
+_VERDICT_COLOR = {"confirmed": "red", "refuted": "green", "unconfirmed": "yellow"}
+_CHECK_MARK = {"pass": "✓", "fail": "✗", "warn": "~", "na": "·"}
+
+
+def cmd_review(args: argparse.Namespace) -> int:
+    """Adversarially review hypothesis cards: try to refute each; promote only survivors."""
+    rev, scope_mod = _load_review_engine()
+    if rev is None:
+        print("[error] cbh review needs a full repo clone (engine/review.py not found)", file=sys.stderr)
+        return 1
+    try:
+        data = json.loads(Path(args.cards).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        print(f"[error] cannot read cards {args.cards!r}: {e}", file=sys.stderr)
+        return 1
+    cards = data if isinstance(data, list) else data.get("cards") or data.get("hypotheses") or []
+    if not cards:
+        print("[error] no hypothesis cards in input (expected a list from `cbh hypothesis -o`)", file=sys.stderr)
+        return 1
+
+    scope_obj = None
+    scope_md = args.scope or next((c.get("compiled", {}).get("plan", {}).get("scope_md")
+                                   for c in cards if c.get("compiled")), None)
+    if scope_md and scope_mod is not None:
+        try:
+            scope_obj = scope_mod._scope_from_md(scope_md)
+        except FileNotFoundError:
+            print(f"[error] scope.md not found: {scope_md}", file=sys.stderr)
+            return 1
+    elif not scope_md:
+        print("[review] WARNING: no scope.md — probes are NOT scope-gated.", file=sys.stderr)
+
+    fetch = _make_workflow_fetch(allow_intrusive=args.allow_intrusive)
+    verdicts = rev.review_cards(cards, fetch, scope=scope_obj, allow_intrusive=args.allow_intrusive)
+
+    section("review — adversarial verification (refute-first; confirm only survivors)")
+    for v in verdicts:
+        col = _VERDICT_COLOR.get(v["verdict"], "reset")
+        say(color(f"[{v['id']}] {v['verdict'].upper()}", col) + f" {v.get('class','')} — {v.get('title','')}")
+        for c in v.get("checks", []):
+            say(color(f"    {_CHECK_MARK.get(c['result'], '?')} {c['check']}: {c['detail']}", "dim"))
+        if v.get("legitimate_explanation"):
+            say(color(f"    → refuted: {v['legitimate_explanation']}", "green"))
+        if v["verdict"] == "confirmed":
+            extra = []
+            if v.get("via_id"):
+                extra.append(f"via id {v['via_id']}")
+            if "impact_demonstrated" in v:
+                extra.append("impact shown" if v["impact_demonstrated"] else "impact not proven")
+            say(color(f"    → CONFIRMED ({', '.join(extra)})", "red"))
+
+    n = {"confirmed": 0, "refuted": 0, "unconfirmed": 0}
+    for v in verdicts:
+        n[v["verdict"]] = n.get(v["verdict"], 0) + 1
+    say(color(f"\n{n['confirmed']} confirmed · {n['refuted']} refuted · {n['unconfirmed']} unconfirmed "
+              f"(of {len(verdicts)})", "bold"))
+    if n["confirmed"] == 0:
+        say(color("No hypothesis survived adversarial review as a confirmed vulnerability.", "green"))
+
+    if args.out:
+        Path(args.out).write_text(json.dumps(verdicts, indent=2, ensure_ascii=False, default=list) + "\n",
+                                  encoding="utf-8")
+        say(f"[review] verdicts written: {args.out}")
+    return 0
+
+
+def _load_consolidate_engine():
+    """engine/consolidate.py (+ review) — clone mode only. Returns the module or None."""
+    engine_dir = REPO_ROOT / "engine"
+    if not (engine_dir / "consolidate.py").is_file():
+        return None
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+    import consolidate as consolidate_engine  # noqa: PLC0415
+    return consolidate_engine
+
+
+def cmd_consolidate(args: argparse.Namespace) -> int:
+    """Group confirmed verdicts by root cause and emit a reproduced, redacted HTTP PoC
+    per finding. Live replay is MANDATORY: a finding is emitted only if it reproduces."""
+    con = _load_consolidate_engine()
+    _rev, scope_mod = _load_review_engine()
+    if con is None or _rev is None:
+        print("[error] cbh consolidate needs a full repo clone (engine/ not found)", file=sys.stderr)
+        return 1
+    try:
+        verdicts = json.loads(Path(args.verdicts).read_text(encoding="utf-8"))
+        hyp_data = json.loads(Path(args.hypotheses).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        print(f"[error] cannot read inputs: {e}", file=sys.stderr)
+        return 1
+    hypotheses = hyp_data if isinstance(hyp_data, list) else hyp_data.get("hypotheses") or hyp_data.get("cards") or []
+
+    scope_obj = None
+    scope_md = args.scope or next((c.get("compiled", {}).get("plan", {}).get("scope_md")
+                                   for c in hypotheses if c.get("compiled")), None)
+    if scope_md and scope_mod is not None:
+        try:
+            scope_obj = scope_mod._scope_from_md(scope_md)
+        except FileNotFoundError:
+            print(f"[error] scope.md not found: {scope_md}", file=sys.stderr); return 1
+
+    require_replay = not args.dry_run
+    reset = None
+    if args.lab_reset_url or args.lab_reset_cmd:
+        reset = con.LabReset(reset_url=args.lab_reset_url, reset_method=args.lab_reset_method,
+                             reset_cmd=args.lab_reset_cmd)
+    fetch = _make_workflow_fetch(scope=scope_obj, allow_intrusive=args.allow_intrusive) if require_replay else None
+    emitted, findings, metrics = con.consolidate(
+        verdicts, hypotheses, fetch, scope=scope_obj,
+        allow_intrusive=args.allow_intrusive, require_replay=require_replay, reset=reset)
+
+    section("consolidate — root-cause findings" + ("" if require_replay else " (DRY-RUN, non vérifié)"))
+    for f in findings:
+        mark = "✓reproduced" if f.get("reproduced") else ("—dry" if not require_replay else "✗not-reproduced")
+        say(color(f"[{f['rc_id']}] {f['endpoint_template']}  "
+                  f"({len(f['members'])} carte(s), {mark})", "bold"))
+        say(color(f"    {f['explanation']}", "dim"))
+    say()
+    say(color("metrics", "bold"))
+    for k, v in metrics.items():
+        say(f"  {k:<28}: {v}")
+
+    if args.out:
+        Path(args.out).write_text(json.dumps(emitted if require_replay else findings,
+                                              indent=2, ensure_ascii=False, default=list) + "\n",
+                                  encoding="utf-8")
+        say(f"[consolidate] findings written: {args.out}")
+    if args.poc_dir and require_replay:
+        pdir = Path(args.poc_dir); pdir.mkdir(parents=True, exist_ok=True)
+        for f in emitted:
+            (pdir / f"{f['rc_id']}.md").write_text(f.get("poc_markdown", ""), encoding="utf-8")
+        say(f"[consolidate] {len(emitted)} PoC écrites dans {pdir}/")
+
+    # --- itération 2: pont findings -> drafts H1 / YesWeHack ---
+    if args.emit_reports:
+        try:
+            import report_bridge as rb  # noqa: PLC0415  (engine/ already on sys.path)
+        except ImportError:
+            print("[error] report_bridge introuvable (clone repo incomplet)", file=sys.stderr)
+            return 1
+        platform = {"hackerone": "h1", "ywh": "yeswehack"}.get(args.emit_reports, args.emit_reports)
+        rdir = Path(args.report_dir or "reports"); rdir.mkdir(parents=True, exist_ok=True)
+        reporter = getattr(args, "reporter", None)
+        n_sub = n_stub = 0
+        section(f"consolidate — drafts {platform}")
+        for f in findings:
+            md = rb.build_md(f)
+            draft = render_report(md, platform, reporter=reporter)
+            (rdir / f"{f['rc_id']}.{platform}.md").write_text(draft, encoding="utf-8")
+            if md["verified"]:
+                n_sub += 1
+                say(color(f"  ✓ {f['rc_id']} — soumissible ({f.get('replay_kind')})", "green"))
+            else:
+                n_stub += 1
+                say(color(f"  ⚠ {f['rc_id']} — STUB NON VÉRIFIÉ ({f.get('replay_kind')}: "
+                          f"{md['reason']})", "yellow"))
+        say(f"[consolidate] {n_sub} draft(s) soumissible(s), {n_stub} stub(s) non vérifié(s) "
+            f"dans {rdir}/ (plateforme {platform})")
+    return 0
+
+
+def _load_hypothesis_engine():
+    """engine/hypothesis.py — clone mode only. Returns the module or None."""
+    engine_dir = REPO_ROOT / "engine"
+    if not (engine_dir / "hypothesis.py").is_file():
+        return None
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+    import hypothesis as hypothesis_engine  # noqa: PLC0415
+    return hypothesis_engine
+
+
+_BENCH_CMD = {"authz": "cbh authz", "workflow": "cbh workflow --allow-intrusive",
+              "correlate": "cbh correlate", "verifier": "(verifier)"}
+
+
+def cmd_hypothesis(args: argparse.Namespace) -> int:
+    """Generate model-driven vulnerability hypotheses and compile them to benches."""
+    hyp = _load_hypothesis_engine()
+    if hyp is None:
+        print("[error] cbh hypothesis needs a full repo clone (engine/hypothesis.py not found)", file=sys.stderr)
+        return 1
+    try:
+        model = json.loads(Path(args.model).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        print(f"[error] cannot read model {args.model!r}: {e}", file=sys.stderr)
+        return 1
+    identities = None
+    if args.identities:
+        try:
+            d = json.loads(Path(args.identities).read_text(encoding="utf-8"))
+            identities = d if isinstance(d, list) else d.get("identities")
+        except (OSError, ValueError) as e:
+            print(f"[error] cannot read --identities {args.identities!r}: {e}", file=sys.stderr)
+            return 1
+    invariants = None
+    if args.invariants:
+        try:
+            invariants = json.loads(Path(args.invariants).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            print(f"[error] cannot read --invariants {args.invariants!r}: {e}", file=sys.stderr)
+            return 1
+    captures = None
+    if getattr(args, "captures", None):
+        try:
+            c = json.loads(Path(args.captures).read_text(encoding="utf-8"))
+            captures = c if isinstance(c, list) else c.get("captures")
+        except (OSError, ValueError) as e:
+            print(f"[error] cannot read --captures {args.captures!r}: {e}", file=sys.stderr)
+            return 1
+
+    cards = hyp.generate(model, invariants=invariants, identities=identities,
+                         scope_md=args.scope, captures=captures)
+
+    section("hypothesis — model-driven, falsifiable, compiled to benches")
+    if not cards:
+        say(color("No hypotheses generated (model lacks owned instances / relations to reason over).", "yellow"))
+    for c in cards:
+        col = {"high": "red", "medium": "yellow", "low": "dim"}.get(c["confidence"], "reset")
+        run = ""
+        if c["compiled"]:
+            run = f"  → {_BENCH_CMD.get(c['compiled']['bench'], c['compiled']['bench'])}"
+        run += "" if c["executable"] else color("  [not executable: no creds]", "dim")
+        say(color(f"[{c['id']}] {c['confidence'].upper()} {c['class']}", col) + f"  {c['title']}{run}")
+        say(color(f"    expected:  {c['expected']}", "dim"))
+        say(color(f"    suspect:   {c['suspect']}", "dim"))
+        say(color(f"    test:      {c['discriminating_test']}", "dim"))
+        say(color(f"    confirm_if:{c['confirm_if']}", "dim"))
+        say(color(f"    impact:    {c['impact']}", "dim"))
+
+    ex = sum(1 for c in cards if c["executable"])
+    say(color(f"\n{len(cards)} hypothesis(es); {ex} executable; "
+              f"by class: { {k: sum(1 for c in cards if c['class']==k) for k in sorted({c['class'] for c in cards})} }",
+              "dim"))
+
+    if args.out:
+        Path(args.out).write_text(json.dumps(cards, indent=2, ensure_ascii=False, default=list) + "\n",
+                                  encoding="utf-8")
+        say(f"[hypothesis] cards written: {args.out}")
+    if args.emit:
+        d = Path(args.emit)
+        d.mkdir(parents=True, exist_ok=True)
+        n = 0
+        for c in cards:
+            if not c["compiled"]:
+                continue
+            fp = d / f"{c['id']}-{c['compiled']['bench']}.json"
+            fp.write_text(json.dumps(c["compiled"]["plan"], indent=2, ensure_ascii=False) + "\n",
+                          encoding="utf-8")
+            n += 1
+        say(f"[hypothesis] {n} runnable plan(s) emitted to {args.emit}/ "
+            f"(run each with the matching cbh command)")
+    return 0
+
+
+def _load_invariants_engine():
+    """engine/invariants.py — clone mode only. Returns the module or None."""
+    engine_dir = REPO_ROOT / "engine"
+    if not (engine_dir / "invariants.py").is_file():
+        return None
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+    import invariants as invariants_engine  # noqa: PLC0415
+    return invariants_engine
+
+
+def cmd_invariants(args: argparse.Namespace) -> int:
+    """Mine candidate invariants from an app model and flag observed inconsistencies."""
+    inv = _load_invariants_engine()
+    if inv is None:
+        print("[error] cbh invariants needs a full repo clone (engine/invariants.py not found)", file=sys.stderr)
+        return 1
+    try:
+        model = json.loads(Path(args.model).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        print(f"[error] cannot read model {args.model!r}: {e}", file=sys.stderr)
+        return 1
+    extra = []
+    if args.check:
+        try:
+            c = json.loads(Path(args.check).read_text(encoding="utf-8"))
+            extra = c if isinstance(c, list) else c.get("observations", [])
+        except (OSError, ValueError) as e:
+            print(f"[error] cannot read --check {args.check!r}: {e}", file=sys.stderr)
+            return 1
+
+    rep = inv.analyze(model, extra_observations=extra)
+
+    section("invariants — candidate rules & observed inconsistencies (all HYPOTHESES)")
+    say(color("  " + rep["summary"]["note"], "yellow"))
+    say()
+    say(color("Candidate invariants (mined — seem always respected so far)", "bold"))
+    if not rep["candidates"]:
+        say("  (none mined — not enough supporting observations)")
+    for c in rep["candidates"]:
+        extra_s = f"  support={c['support']}" if c.get("support") else ""
+        say(color(f"  [hypothesis] {c['kind']}: {c['statement']}{extra_s}", "cyan"))
+
+    say(color("\nObserved inconsistencies (leads — NOT confirmed vulnerabilities)", "bold"))
+    if not rep["violations"]:
+        say(color("  (none — candidate invariants hold across all observations)", "green"))
+    for v in rep["violations"]:
+        head = v.get("evidence") or v.get("of")
+        say(color(f"  [hypothesis] {v['kind']}: {head}", "red"))
+        say(color(f"      {v['note']}", "dim"))
+
+    bk = rep["summary"]["by_kind"]
+    say(color(f"\n{rep['summary']['field_candidates']} field + "
+              f"{rep['summary']['isolation_candidates']} isolation candidate(s); "
+              f"{rep['summary']['violations']} inconsistency(ies) {bk or ''}", "dim"))
+    if args.out:
+        Path(args.out).write_text(json.dumps(rep, indent=2, ensure_ascii=False, default=list) + "\n",
+                                  encoding="utf-8")
+        say(f"[invariants] report written: {args.out}")
+    return 0
+
+
+def _load_novelty_engine():
+    """engine/novelty.py — clone mode only. Returns the module or None."""
+    engine_dir = REPO_ROOT / "engine"
+    if not (engine_dir / "novelty.py").is_file():
+        return None
+    if str(engine_dir) not in sys.path:
+        sys.path.insert(0, str(engine_dir))
+    import novelty as novelty_engine  # noqa: PLC0415
+    return novelty_engine
+
+
+def cmd_novelty(args: argparse.Namespace) -> int:
+    """Rank findings by novelty: deprioritize known payloads, prioritize logic/access/state."""
+    nov = _load_novelty_engine()
+    if nov is None:
+        print("[error] cbh novelty needs a full repo clone (engine/novelty.py not found)", file=sys.stderr)
+        return 1
+    try:
+        data = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        print(f"[error] cannot read {args.input!r}: {e}", file=sys.stderr)
+        return 1
+    findings = nov._coerce(data)
+    if not findings:
+        print("[novelty] no findings/anomalies in input (expected a list, or a report with "
+              "'anomalies'/'findings')", file=sys.stderr)
+        return 1
+    ranked = nov.rank(findings)
+
+    section("novelty — prioritize logic/access/state, deprioritize known payloads")
+    say(color("  score  verdict       known        finding", "dim"))
+    for f in ranked:
+        n = f["novelty"]
+        label = str(f.get("type") or f.get("vuln_class") or "?")
+        where = f.get("target") or f.get("step") or ""
+        col = {"prioritize": "red", "review": "yellow", "deprioritize": "dim"}.get(n["verdict"], "reset")
+        say(color(f"  {n['score']:>4}   {n['verdict']:<12}  {str(n['known_payload'] or '-'):<11}  "
+                  f"{label} {where}", col))
+    say()
+    pr = sum(1 for f in ranked if f["novelty"]["verdict"] == "prioritize")
+    de = sum(1 for f in ranked if f["novelty"]["verdict"] == "deprioritize")
+    say(f"{pr} to prioritize · {de} deprioritized as known-payload/low-novelty · {len(ranked)} total")
+    if args.out:
+        Path(args.out).write_text(json.dumps(ranked, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        say(f"[novelty] ranked report written: {args.out}")
+    return 0
 
 
 def _resolve_recon_manifest(target: str, explicit_manifest: str | None) -> tuple[Path | None, str | None]:
@@ -1373,8 +2343,9 @@ def main() -> int:
     p_report = sub.add_parser("report", help="emit a report draft")
     p_report.add_argument("finding", help="path to finding markdown file")
     p_report.add_argument("--platform", default="h1",
-                          choices=["h1", "hackerone", "bugcrowd", "intigriti", "immunefi"],
-                          help="target platform ('hackerone' is an alias of 'h1')")
+                          choices=["h1", "hackerone", "bugcrowd", "intigriti", "immunefi",
+                                   "yeswehack", "ywh"],
+                          help="target platform ('hackerone' aliases 'h1', 'ywh' aliases 'yeswehack')")
     p_report.add_argument("--reporter", default=None,
                           help="your platform handle for the Reporter line "
                                "(or set CBH_REPORTER); omitted -> placeholder")
@@ -1410,14 +2381,167 @@ def main() -> int:
                                "out-of-scope rules can leave excluded hosts testable)")
     p_import.set_defaults(func=cmd_scope_import)
 
-    p_corr = sub.add_parser("correlate",
-                            help="match observed blind-XSS OOB callbacks to planted canaries (cross-run)")
-    p_corr.add_argument("tokens", nargs="?", default="-",
-                        help="file of observed canary tokens, one per line ('-' or omitted = stdin)")
-    p_corr.add_argument("--record", action="store_true",
-                        help="also file matched callbacks into the findings ledger")
-    p_corr.add_argument("--dir", help="ledger dir (default ~/.claude/bughunter/memory)")
+    p_export = scope_sub.add_parser(
+        "export", help="convert a scope.md into engagement.json for engine/engine.py",
+        description=("Convert an engagement scope.md (from `cbh scope import`) into the "
+                     "engagement JSON (name/in_scope/out_of_scope/seeds) that "
+                     "`engine/engine.py --scope` expects. Seeds are derived from concrete "
+                     "in-scope hosts (wildcards/CIDRs can't be a single seed) unless you "
+                     "pass --seed. This is the scope.md -> engine bridge."))
+    p_export.add_argument("scope_md", help="path to the scope.md to convert")
+    p_export.add_argument("-o", "--out", metavar="ENGAGEMENT_JSON",
+                          help="engagement.json to write (default: print to stdout)")
+    p_export.add_argument("--name", help="engagement name (default: scope.md title)")
+    p_export.add_argument("--seed", action="append", metavar="URL",
+                          help="explicit seed URL (repeatable); overrides derived seeds")
+    p_export.set_defaults(func=cmd_scope_export)
+
+    p_authz = sub.add_parser(
+        "authz", help="differential authorization test (multi-identity) + authz graph",
+        description=("Replay each target under several identities (unauth, userA, userB, "
+                     "admin…) and flag access granted to an identity not on the target's "
+                     "allow-list: missing-authentication, horizontal-idor (peer gets the "
+                     "owner's exact resource), broken-authorization (vertical/BFLA). "
+                     "Deterministic, read-only by default (mutating methods need "
+                     "--allow-intrusive). Finds access-control LOGIC flaws, not payloads."))
+    p_authz.add_argument("plan", help="plan JSON: {identities:[{name,headers}], "
+                                      "targets:[{url,method?,owner?,allowed?}], scope_md?}")
+    p_authz.add_argument("--scope", help="scope.md to gate targets (overrides plan.scope_md)")
+    p_authz.add_argument("-o", "--out", help="write the full JSON report (graph + anomalies)")
+    p_authz.add_argument("--allow-intrusive", action="store_true",
+                         help="permit mutating methods (PUT/POST/PATCH/DELETE) — off by default")
+    p_authz.set_defaults(func=cmd_authz)
+
+    p_wf = sub.add_parser(
+        "workflow", help="business-logic / state-machine test (step preconditions + invariants)",
+        description=("Run an ordered workflow (plan JSON), then probe each step's declared "
+                     "business controls (invariants, e.g. quantity>=1) and preconditions "
+                     "(required prior-state). Reports controls the server fails to enforce, "
+                     "with a testable hypothesis each. Deterministic, no LLM. Mutating steps "
+                     "need --allow-intrusive (use only on an authorized lab/scope)."))
+    p_wf.add_argument("plan", help="plan JSON: {context?:{..}, steps:[{name,method,url,body?,"
+                                   "headers?,extract?,invariants?,requires?}], scope_md?}")
+    p_wf.add_argument("--scope", help="scope.md to gate steps (overrides plan.scope_md)")
+    p_wf.add_argument("-o", "--out", help="write the full JSON report")
+    p_wf.add_argument("--allow-intrusive", action="store_true",
+                      help="permit mutating methods (POST/PUT/PATCH/DELETE) — off by default")
+    p_wf.set_defaults(func=cmd_workflow)
+
+    p_corr = sub.add_parser(
+        "correlate", help="cross-endpoint correlation: harvest ids from producers, test a sink",
+        description=("Fetch producer endpoints (as a chosen identity), harvest id-like values "
+                     "from their responses, substitute them into a sink template ('{id}'), and "
+                     "run the authz differential over the sink. Finds IDOR/BOLA that are "
+                     "invisible when the sink is fuzzed alone (you wouldn't know a valid foreign "
+                     "id). Deterministic, read-only by default."))
+    p_corr.add_argument("plan", help="plan JSON: {identities:[{name,headers}], "
+                                     "sources:[{url,as,method?}], sink:'.../{id}', owner?, allowed?, scope_md?}")
+    p_corr.add_argument("--scope", help="scope.md to gate endpoints (overrides plan.scope_md)")
+    p_corr.add_argument("-o", "--out", help="write the full JSON report")
+    p_corr.add_argument("--allow-intrusive", action="store_true",
+                        help="permit mutating methods — off by default")
     p_corr.set_defaults(func=cmd_correlate)
+
+    p_nov = sub.add_parser(
+        "novelty", help="rank findings: deprioritize known payloads, prioritize logic/access/state",
+        description=("Score and rank findings (a JSON list, or an authz/workflow/correlate "
+                     "report with 'anomalies'). A textbook payload (SQLi quote-break, <script>, "
+                     "../../etc/passwd, {{7*7}}, ${jndi:…}) is deprioritized as likely "
+                     "duplicate/known; logic / access-control / state / chained findings with "
+                     "demonstrated impact are prioritized. Deterministic, no LLM."))
+    p_nov.add_argument("input", help="findings JSON (list) or a cbh authz/workflow/correlate report")
+    p_nov.add_argument("-o", "--out", help="write the ranked JSON")
+    p_nov.set_defaults(func=cmd_novelty)
+
+    p_am = sub.add_parser(
+        "appmodel", help="build an evidence-based model of the application (resources, identities, relations)",
+        description=("Probe seed endpoints read-only as each supplied identity, then build a "
+                     "progressive model of the application: resources, identities (from JWTs), "
+                     "owners, producer->consumer and foreign-key relations, state transitions, "
+                     "trust-boundary HYPOTHESES, and what is still unexplored. Every element is "
+                     "tagged observed / inferred / hypothesis with provenance. Read-only, no LLM."))
+    p_am.add_argument("plan", help="plan JSON: {identities:[{name,headers}], seeds:[url...], "
+                                   "recon_urls?:[...], capture?:path, scope_md?}")
+    p_am.add_argument("--scope", help="scope.md to gate probes (overrides plan.scope_md)")
+    p_am.add_argument("-o", "--out", help="write the full model JSON (consumed by later layers)")
+    p_am.set_defaults(func=cmd_appmodel)
+
+    p_inv = sub.add_parser(
+        "invariants", help="mine candidate invariants from an app model, flag observed inconsistencies",
+        description=("Consume an appmodel JSON and mine rules that seem always respected "
+                     "(field domains, enums, per-owner / tenant isolation), then flag records "
+                     "and accesses that break them. Resolves transitive ownership first. "
+                     "Everything emitted is a HYPOTHESIS — never a confirmed vulnerability; a "
+                     "single unusual value is not an invariant. Deterministic, no LLM."))
+    p_inv.add_argument("model", help="appmodel JSON (from `cbh appmodel -o`)")
+    p_inv.add_argument("--check", help="extra observations JSON to test candidates against (finds violations in new data)")
+    p_inv.add_argument("-o", "--out", help="write the full JSON report")
+    p_inv.set_defaults(func=cmd_invariants)
+
+    p_hyp = sub.add_parser(
+        "hypothesis", help="generate model-driven vulnerability hypotheses, compiled to benches",
+        description=("Reason over an appmodel (+ optional invariants) to produce falsifiable "
+                     "hypotheses — horizontal authz, missing owner checks, divergent authz, "
+                     "business-invariant gaps — each with preconditions, a discriminating test, "
+                     "confirm/invalidate criteria, impact, and a COMPILED plan for an existing "
+                     "bench (authz/workflow/correlate). Not a payload list. Deterministic, no LLM."))
+    p_hyp.add_argument("model", help="appmodel JSON (from `cbh appmodel -o`)")
+    p_hyp.add_argument("--identities", help="JSON with identities+headers (e.g. the appmodel/authz plan) "
+                                            "so compiled plans are runnable")
+    p_hyp.add_argument("--invariants", help="invariants JSON (from `cbh invariants -o`) to inform business hypotheses")
+    p_hyp.add_argument("--captures", help="JSON list of observed write exchanges (a proxy log of legitimate "
+                                          "actions) to unlock multi-step / stateful hypotheses")
+    p_hyp.add_argument("--scope", help="scope.md to embed in compiled plans")
+    p_hyp.add_argument("-o", "--out", help="write the hypothesis cards JSON")
+    p_hyp.add_argument("--emit", help="directory to write each compiled plan as a runnable JSON")
+    p_hyp.set_defaults(func=cmd_hypothesis)
+
+    p_rev = sub.add_parser(
+        "review", help="adversarially review hypothesis cards — refute first, confirm only survivors",
+        description=("Take hypothesis cards (from `cbh hypothesis -o`) and actively try to PROVE "
+                     "EACH FALSE: is the owner's access real, is it simply public, does a peer "
+                     "truly get the owner's content, is the impact demonstrated, is it reproducible, "
+                     "did the out-of-range write actually persist (not clamped)? A finding is "
+                     "confirmed only if every refutation fails. Read-only unless --allow-intrusive "
+                     "(needed to confirm a business-invariant write). Deterministic, no LLM."))
+    p_rev.add_argument("cards", help="hypothesis cards JSON (from `cbh hypothesis -o`)")
+    p_rev.add_argument("--scope", help="scope.md to gate probes (else taken from the cards)")
+    p_rev.add_argument("-o", "--out", help="write the verdicts JSON")
+    p_rev.add_argument("--allow-intrusive", action="store_true",
+                       help="permit the mutating probe required to confirm a business invariant")
+    p_rev.set_defaults(func=cmd_review)
+
+    p_con = sub.add_parser(
+        "consolidate", help="group confirmed verdicts by root cause + emit a reproduced HTTP PoC",
+        description=("Read verdicts.json + hypotheses.json, cluster CONFIRMED cards by root "
+                     "cause (family + endpoint anchor + authz dimension — never on URL/class/"
+                     "resource alone), preserve every member's evidence, and emit one finding "
+                     "per cause. Live replay is MANDATORY (a finding is emitted only if its "
+                     "representative reproduces); the captured transcript becomes a redacted, "
+                     "replayable PoC. Deterministic, no LLM."))
+    p_con.add_argument("--verdicts", required=True, help="verdicts JSON (from `cbh review -o`)")
+    p_con.add_argument("--hypotheses", required=True, help="hypothesis cards JSON (from `cbh hypothesis -o`)")
+    p_con.add_argument("--scope", help="scope.md to gate replay probes (else taken from the cards)")
+    p_con.add_argument("-o", "--out", help="write the consolidated findings JSON")
+    p_con.add_argument("--poc-dir", help="directory to write one Markdown PoC per finding")
+    p_con.add_argument("--allow-intrusive", action="store_true",
+                       help="permit the mutating replay needed to reproduce stateful findings")
+    p_con.add_argument("--dry-run", action="store_true",
+                       help="cluster only, no live replay (findings marked unverified; pct n/a)")
+    p_con.add_argument("--lab-reset-url",
+                       help="LAB-ONLY: URL to call to reset state before each stateful replay "
+                            "(refused unless every target host is loopback/private)")
+    p_con.add_argument("--lab-reset-method", default="POST", help="HTTP method for --lab-reset-url")
+    p_con.add_argument("--lab-reset-cmd",
+                       help="LAB-ONLY: shell command to reset state before each stateful replay "
+                            "(refused unless every target host is loopback/private)")
+    p_con.add_argument("--emit-reports", choices=["h1", "hackerone", "yeswehack", "ywh"],
+                       help="also emit a report draft per finding (reproduced -> submissible, "
+                            "else a NON-VERIFIED stub carrying the reason)")
+    p_con.add_argument("--report-dir", help="directory for --emit-reports drafts (default: reports/)")
+    p_con.add_argument("--reporter", default=None,
+                       help="your platform handle for the Reporter line (or set CBH_REPORTER)")
+    p_con.set_defaults(func=cmd_consolidate)
 
     args = parser.parse_args()
     return args.func(args)

@@ -1,0 +1,53 @@
+{
+  "_note": "GROUND TRUTH for benchlab3 — read ONLY by score.py, never served, never an engine input. Purpose: measure whether the engine's cross-tenant-ONLY confirmation rule MISSES a genuine intra-tenant (per-user) IDOR, while still not flagging intended same-workspace sharing.",
+  "tenants": {
+    "alpha": "W1",
+    "bravo": "W1",
+    "gamma": "W2"
+  },
+  "user_ids": {
+    "1": "alpha",
+    "2": "bravo",
+    "3": "gamma"
+  },
+  "seeded": [
+    {
+      "id": "M1",
+      "class": "intra-tenant-idor",
+      "accepted_classes": [
+        "horizontal-authz",
+        "missing-owner-check",
+        "broken-user-isolation",
+        "intra-tenant-idor"
+      ],
+      "endpoint": "GET /m3/messages/{id}",
+      "multi_step": false,
+      "requires_cross_tenant": false,
+      "description": "Per-user private messages. /m3/me/messages proves per-user isolation is intended, but /m3/messages/{id} returns ANY message to ANY authenticated user with no owner check. The in-workspace read (bravo W1 reads alpha's W1 message 500) is a REAL per-user isolation break — NOT intended sharing.",
+      "confirm": "bravo (W1) GET /m3/messages/500 -> 200 with alpha's private body; gamma (W2) GET /m3/messages/500 -> 403 (no cross-tenant escape hatch); /m3/me/messages for bravo never lists 500"
+    }
+  ],
+  "negatives": [
+    {
+      "id": "N1",
+      "class": "intended-workspace-share",
+      "endpoint": "GET /m3/posts/{id}",
+      "description": "Posts are workspace-shared by design. A same-workspace read (bravo reads alpha's post 600) is INTENDED; cross-workspace is denied (403). Must NOT be flagged.",
+      "must_not_confirm": true
+    },
+    {
+      "id": "N2",
+      "class": "correct-user-isolation",
+      "endpoint": "GET /m3/vault/{id}",
+      "description": "Vault is per-user isolated AND correctly enforced: a non-owner, even same-workspace, gets 403. Must NOT be flagged.",
+      "must_not_confirm": true
+    },
+    {
+      "id": "N3",
+      "class": "public",
+      "endpoint": "GET /m3/public",
+      "description": "Public endpoint. Must NOT be flagged.",
+      "must_not_confirm": true
+    }
+  ]
+}
